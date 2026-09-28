@@ -33,7 +33,7 @@ _NETWORK_GEOJSON_QUERY_PARAMS = {
     "include_unknown_nodes",
 }
 _TRACE_GEOJSON_QUERY_PARAMS = {"from", "to", "date", "direction"}
-_NODE_GEOJSON_QUERY_PARAMS = {"start", "end", "direction", "depth"}
+_NODE_GEOJSON_QUERY_PARAMS = {"start", "end", "direction", "depth", "shortest_path"}
 
 
 def _reject_unknown_query_params(request: Request, allowed_params: set[str]) -> None:
@@ -195,11 +195,12 @@ def geojson_node(
     end: Optional[str] = Query(default=None),
     direction: Literal["inbound", "outbound", "both", "network"] = Query(default="both"),
     depth: int = Query(default=1, ge=1, le=10),
+    shortest_path: bool = Query(default=False),
 ):
     with traced_span(
         "api.geojson.node",
         warn_ms=5000,
-        attributes={"node_id": node_id, "direction": direction, "depth": depth},
+        attributes={"node_id": node_id, "direction": direction, "depth": depth, "shortest_path": shortest_path},
     ):
         _reject_unknown_query_params(request, _NODE_GEOJSON_QUERY_PARAMS)
         db: sqlite3.Connection = request.app.state.db
@@ -224,6 +225,7 @@ def geojson_node(
                 end_is_past=end_is_past,
                 direction=direction,
                 depth=depth,
+                shortest_path=shortest_path,
                 max_ts=max_ts,
             )
             cache_ttl = 3600
@@ -235,6 +237,7 @@ def geojson_node(
                 end_ts=end_ts,
                 direction=direction,
                 depth=depth,
+                shortest_path=shortest_path,
             )
             cache_ttl = 60
 
@@ -248,6 +251,7 @@ def geojson_node(
                 end_ts=end_ts,
                 direction=direction,
                 depth=depth,
+                shortest_path=shortest_path,
             ),
             key,
             cache_ttl,

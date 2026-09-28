@@ -33,6 +33,10 @@
     <label>End
       <input type="datetime-local" x-model="end" @change="onTimeChange()">
     </label>
+    <label>
+      <input type="checkbox" x-model="shortestPath" @change="onChange()">
+      Shortest path only
+    </label>
   </div>
 
   <div class="view-toggle">
@@ -172,6 +176,7 @@ function nodeControls() {
     direction: p.get('direction') || 'both',
     start: hasTimeInUrl ? utcToLocal(p.get('start')) : utcToLocal('{{ default_start }}'),
     end: hasTimeInUrl ? utcToLocal(p.get('end')) : utcToLocal('{{ default_end }}'),
+    shortestPath: p.get('shortest_path') === 'true',
     userSetTime: hasTimeInUrl,
     viewMode: p.get('view') === 'map' ? 'map' : 'graph',
     loading: false,
@@ -207,6 +212,7 @@ function nodeControls() {
       q.set('direction', this.direction);
       q.set('start', localToUtc(this.start));
       q.set('end', localToUtc(this.end));
+      if (this.shortestPath) q.set('shortest_path', 'true');
       return '/graph/node/' + nodeId + '?' + q;
     },
     get mapUrl() {
@@ -215,6 +221,7 @@ function nodeControls() {
       q.set('direction', this.direction);
       q.set('start', localToUtc(this.start));
       q.set('end', localToUtc(this.end));
+      if (this.shortestPath) q.set('shortest_path', 'true');
       return '/api/geojson/node/' + nodeId + '?' + q;
     },
     setViewMode(mode) {
@@ -244,6 +251,7 @@ function nodeControls() {
       for (const [k, v] of Object.entries({
         depth: this.depth,
         direction: this.direction,
+        shortest_path: this.shortestPath ? 'true' : '',
         view: this.viewMode === 'map' ? 'map' : '',
       })) {
         if (v) u.searchParams.set(k, v); else u.searchParams.delete(k);
