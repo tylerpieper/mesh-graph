@@ -637,6 +637,39 @@ def build_trace_graph(
     return G
 
 
+def _filter_shortest_paths(rows: list[sqlite3.Row], node_id: int, mode: str) -> list[sqlite3.Row]:
+    G_w = nx.DiGraph()
+    for r in rows:
+        u, v = r["link_start"], r["link_end"]
+        w = _snr_weight(r["snr"])
+        if G_w.has_edge(u, v):
+            G_w[u][v]['weight'] = min(G_w[u][v]['weight'], w)
+        else:
+            G_w.add_edge(u, v, weight=w)
+
+    keep_edges = set()
+    if mode in ("outbound", "both"):
+        try:
+            _, paths = nx.single_source_dijkstra(G_w, node_id, weight='weight')
+            for path in paths.values():
+                for i in range(len(path) - 1):
+                    keep_edges.add((path[i], path[i+1]))
+        except nx.NodeNotFound:
+            pass
+
+    if mode in ("inbound", "both"):
+        G_rev = G_w.reverse()
+        try:
+            _, paths = nx.single_source_dijkstra(G_rev, node_id, weight='weight')
+            for path in paths.values():
+                for i in range(len(path) - 1):
+                    keep_edges.add((path[i+1], path[i]))
+        except nx.NodeNotFound:
+            pass
+
+    return [r for r in rows if (r["link_start"], r["link_end"]) in keep_edges]
+
+
 def build_node_graph(
     conn: sqlite3.Connection,
     node_id: int,
@@ -645,6 +678,7 @@ def build_node_graph(
     direction: str = "both",
     depth: int = 1,
     clickable: bool = False,
+    shortest_path: bool = False,
 ) -> nx.DiGraph:
     if direction not in {"inbound", "outbound", "both", "network"}:
         raise ValueError(f"Unsupported direction '{direction}'")
@@ -723,6 +757,8 @@ def build_node_graph(
             if mode == "inbound" and not (start_depth > end_depth):
                 continue
             selected.append(row)
+        if shortest_path:
+            return _filter_shortest_paths(selected, node_id, mode)
         return selected
 
     # Collect relevant nodenums to avoid the expensive DISTINCT stub query

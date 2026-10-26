@@ -801,12 +801,13 @@ def build_node_geojson(
     end_ts: Optional[int] = None,
     direction: str = "both",
     depth: int = 1,
+    shortest_path: bool = False,
 ) -> dict:
     """Build a GeoJSON FeatureCollection for a node neighborhood."""
     with traced_span(
         "geo.build_node_geojson",
         warn_ms=2000,
-        attributes={"node_id": node_id, "direction": direction, "depth": depth},
+        attributes={"node_id": node_id, "direction": direction, "depth": depth, "shortest_path": shortest_path},
     ) as span:
         if direction not in {"inbound", "outbound", "both", "network"}:
             raise ValueError(f"Unsupported direction '{direction}'")
@@ -856,6 +857,11 @@ def build_node_geojson(
             if key not in seen_keys:
                 seen_keys.add(key)
                 rows.append(row)
+
+        if shortest_path:
+            from mesh_graph.graph.builder import _filter_shortest_paths
+            mode = "both" if direction == "network" else direction
+            rows = _filter_shortest_paths(rows, node_id, mode)
 
         # Build adjacency and collect positions from materialized link columns
         node_ids = set(seen_nodes)

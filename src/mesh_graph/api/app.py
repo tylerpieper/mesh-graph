@@ -49,7 +49,7 @@ _TRACE_GRAPH_QUERY_PARAMS = {
     "communities",
     "clickable",
 }
-_NODE_GRAPH_QUERY_PARAMS = {"format", "start", "end", "direction", "depth", "clickable"}
+_NODE_GRAPH_QUERY_PARAMS = {"format", "start", "end", "direction", "depth", "clickable", "shortest_path"}
 
 
 def _parse_time_range(
@@ -286,11 +286,12 @@ def create_app(
         direction: Literal["inbound", "outbound", "both", "network"] = Query(default="both"),
         depth: int = Query(default=1, ge=1, le=10),
         clickable: bool = Query(default=False),
+        shortest_path: bool = Query(default=False),
     ):
         with traced_span(
             "api.graph.node",
             warn_ms=5000,
-            attributes={"format": format, "direction": direction, "depth": depth},
+            attributes={"format": format, "direction": direction, "depth": depth, "shortest_path": shortest_path},
         ):
             _reject_unknown_query_params(request, _NODE_GRAPH_QUERY_PARAMS)
             if format not in _MEDIA_TYPES:
@@ -317,6 +318,7 @@ def create_app(
                     direction=direction,
                     depth=depth,
                     clickable=clickable,
+                    shortest_path=shortest_path,
                     format=format,
                     layout="dot",
                     max_ts=max_ts,
@@ -331,6 +333,7 @@ def create_app(
                     direction=direction,
                     depth=depth,
                     clickable=clickable,
+                    shortest_path=shortest_path,
                     format=format,
                     layout="dot",
                 )
@@ -347,6 +350,7 @@ def create_app(
                     direction=direction,
                     depth=depth,
                     clickable=clickable,
+                    shortest_path=shortest_path,
                 ),
                 ck,
                 cache_ttl,
