@@ -376,15 +376,16 @@ def build_simple_network_graph(
     include_unknown_nodes: bool = True,
     include_clients: bool = True,
     clickable: bool = False,
+    channel: Optional[str] = None,
 ) -> nx.DiGraph:
     with traced_span(
         "graph.build_simple_network_graph",
         warn_ms=2000,
-        attributes={"graph.start_ts": start_ts, "graph.end_ts": end_ts},
+        attributes={"graph.start_ts": start_ts, "graph.end_ts": end_ts, "graph.channel": channel},
     ) as span:
         G = nx.DiGraph()
         edge_snrs: dict[tuple[str, str], list[float]] = {}
-        rows = get_links_for_network(conn, start_ts=start_ts, end_ts=end_ts)
+        rows = get_links_for_network(conn, start_ts=start_ts, end_ts=end_ts, channel=channel)
         span.set_attribute("graph.input_rows", len(rows))
         role_rows = conn.execute("SELECT nodenum, role FROM nodes").fetchall()
         role_by_node = {row["nodenum"]: row["role"] for row in role_rows}
@@ -679,6 +680,7 @@ def build_node_graph(
     depth: int = 1,
     clickable: bool = False,
     shortest_path: bool = False,
+    channel: Optional[str] = None,
 ) -> nx.DiGraph:
     if direction not in {"inbound", "outbound", "both", "network"}:
         raise ValueError(f"Unsupported direction '{direction}'")
@@ -706,6 +708,7 @@ def build_node_graph(
             end_ts=end_ts,
             direction=sql_direction,
             exclude_string_nodes=True,
+            channel=channel,
         )
         all_rows.extend(new_rows)
         next_frontier: set[int] = set()
@@ -836,13 +839,14 @@ def compute_route_paths(
     start_ts: Optional[int] = None,
     end_ts: Optional[int] = None,
     direction: Literal["both", "out", "in"] = "both",
+    channel: Optional[str] = None,
 ) -> tuple[dict[tuple[tuple, bool], int], dict[tuple[tuple, bool], dict[tuple, list[float]]]]:
     """Aggregate shortest paths and per-hop SNRs between two nodes across matching traces."""
     if from_node == to_node:
         return {}, {}
 
     links = get_routes_links_between_nodes(
-        conn, node_a=from_node, node_b=to_node, start_ts=start_ts, end_ts=end_ts
+        conn, node_a=from_node, node_b=to_node, start_ts=start_ts, end_ts=end_ts, channel=channel
     )
 
     traces: dict[tuple, list] = {}
@@ -901,6 +905,7 @@ def build_routes_graph(
     min_count: int = 0,
     direction: Literal["both", "out", "in"] = "both",
     clickable: bool = False,
+    channel: Optional[str] = None,
 ) -> nx.MultiDiGraph:
     path_counts, path_edge_snrs = compute_route_paths(
         conn,
@@ -909,6 +914,7 @@ def build_routes_graph(
         start_ts=start_ts,
         end_ts=end_ts,
         direction=direction,
+        channel=channel,
     )
 
     G = nx.MultiDiGraph()

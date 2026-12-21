@@ -137,3 +137,134 @@ def test_geojson_node_unknown_param_returns_400(client, db):
     _insert_positioned_link(db)
     resp = client.get(f"/api/geojson/node/!{NODE_A:08x}?foo=bar")
     assert resp.status_code == 400
+
+
+def test_geojson_network_channel_filtering_and_cache_isolation(client, db):
+    node_c = 0xAAAA0003
+    pos_a, pos_b = _set_positions(db)
+    upsert_node(db, node_c, long_name="C", short_name="C", role="ROUTER")
+    upsert_position(db, node_c, 5000000, 6000000, 32, "position_app")
+    pos_c = db.execute("SELECT id FROM positions WHERE latitude_i = ?", (5000000,)).fetchone()[0]
+
+    insert_link(
+        db,
+        trace_id=1,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        link_start_position_id=pos_a,
+        link_end_position_id=pos_b,
+        channel_id="LongFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=node_c,
+        link_start=NODE_A,
+        link_end=node_c,
+        link_start_position_id=pos_a,
+        link_end_position_id=pos_c,
+        channel_id="MediumFast",
+    )
+
+    lf_data = json.loads(client.get("/api/geojson/network?channel=LongFast").content)
+    mf_data = json.loads(client.get("/api/geojson/network?channel=MediumFast").content)
+    all_data = json.loads(client.get("/api/geojson/network").content)
+
+    lf_nodes = {
+        f["properties"]["nodenum"]
+        for f in lf_data["features"]
+        if f["properties"]["layer"] == "node"
+    }
+    mf_nodes = {
+        f["properties"]["nodenum"]
+        for f in mf_data["features"]
+        if f["properties"]["layer"] == "node"
+    }
+    all_nodes = {
+        f["properties"]["nodenum"]
+        for f in all_data["features"]
+        if f["properties"]["layer"] == "node"
+    }
+
+    assert lf_nodes == {NODE_A, NODE_B}
+    assert mf_nodes == {NODE_A, node_c}
+    assert all_nodes == {NODE_A, NODE_B, node_c}
+    assert len(client.app.state._geojson_cache._data) == 3
+
+
+def test_geojson_node_channel_filtering_and_cache_isolation(client, db):
+    node_c = 0xAAAA0003
+    node_d = 0xAAAA0004
+    pos_a, pos_b = _set_positions(db)
+    upsert_node(db, node_c, long_name="C", short_name="C", role="ROUTER")
+    upsert_node(db, node_d, long_name="D", short_name="D", role="ROUTER")
+    upsert_position(db, node_c, 5000000, 6000000, 32, "position_app")
+    upsert_position(db, node_d, 7000000, 8000000, 32, "position_app")
+    pos_c = db.execute("SELECT id FROM positions WHERE latitude_i = ?", (5000000,)).fetchone()[0]
+    pos_d = db.execute("SELECT id FROM positions WHERE latitude_i = ?", (7000000,)).fetchone()[0]
+
+    insert_link(
+        db,
+        trace_id=1,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        link_start_position_id=pos_a,
+        link_end_position_id=pos_b,
+        channel_id="LongFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=node_c,
+        link_start=NODE_A,
+        link_end=node_c,
+        link_start_position_id=pos_a,
+        link_end_position_id=pos_c,
+        channel_id="MediumFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=node_d,
+        link_start=node_c,
+        link_end=node_d,
+        link_start_position_id=pos_c,
+        link_end_position_id=pos_d,
+        channel_id="MediumFast",
+    )
+
+    # depth=1
+    d1_lf = json.loads(
+        client.get(f"/api/geojson/node/!{NODE_A:08x}?depth=1&channel=LongFast").content
+    )
+    d1_mf = json.loads(
+        client.get(f"/api/geojson/node/!{NODE_A:08x}?depth=1&channel=MediumFast").content
+    )
+    assert {
+        f["properties"]["nodenum"] for f in d1_lf["features"] if f["properties"]["layer"] == "node"
+    } == {NODE_A, NODE_B}
+    assert {
+        f["properties"]["nodenum"] for f in d1_mf["features"] if f["properties"]["layer"] == "node"
+    } == {NODE_A, node_c}
+
+    # depth=2 (non-version cache key branch)
+    d2_lf = json.loads(
+        client.get(f"/api/geojson/node/!{NODE_A:08x}?depth=2&channel=LongFast").content
+    )
+    d2_mf = json.loads(
+        client.get(f"/api/geojson/node/!{NODE_A:08x}?depth=2&channel=MediumFast").content
+    )
+    assert {
+        f["properties"]["nodenum"] for f in d2_lf["features"] if f["properties"]["layer"] == "node"
+    } == {NODE_A, NODE_B}
+    assert {
+        f["properties"]["nodenum"] for f in d2_mf["features"] if f["properties"]["layer"] == "node"
+    } == {NODE_A, node_c, node_d}
+    assert len(client.app.state._geojson_cache._data) == 4

@@ -5,6 +5,17 @@
   <h1>Network Graph</h1>
 
   <div class="controls">
+    <label>Channel
+      <select x-model="channel" @change="onChange()">
+        <option value="">All channels</option>
+        {% for ch in channels %}
+        <option value="{{ ch }}" {% if selected_channel == ch %}selected{% endif %}>{{ ch }}</option>
+        {% endfor %}
+        {% if selected_channel and selected_channel not in channels %}
+        <option value="{{ selected_channel }}" selected>{{ selected_channel }}</option>
+        {% endif %}
+      </select>
+    </label>
     <label>Start
       <input type="datetime-local" x-model="start" @change="onTimeChange()">
     </label>
@@ -36,6 +47,7 @@
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.zoomIn()" title="Zoom In">+</button>
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.zoomOut()" title="Zoom Out">-</button>
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.reset()" title="Reset Zoom">↺</button>
+      <a :href="graphUrl" target="_blank" rel="noopener" title="Open SVG in new tab">↗</a>
     </div>
     <object x-ref="graphObj" :data="graphUrl" type="image/svg+xml"
             @load="loading = false; initPanZoom($el)" @error="loading = false"
@@ -57,6 +69,7 @@ function networkControls() {
     start: hasTimeInUrl ? utcToLocal(p.get('start')) : utcToLocal('{{ default_start }}'),
     end: hasTimeInUrl ? utcToLocal(p.get('end')) : utcToLocal('{{ default_end }}'),
     userSetTime: hasTimeInUrl,
+    channel: p.get('channel') || '',
     snrLabels: p.get('snr_labels') === 'true',
     includeClients: p.get('include_clients') === 'true',
     includeUnknown: p.get('include_unknown_nodes') === 'true',
@@ -66,6 +79,7 @@ function networkControls() {
       const q = new URLSearchParams({ format: 'svg', clickable: 'true' });
       q.set('start', localToUtc(this.start));
       q.set('end', localToUtc(this.end));
+      if (this.channel) q.set('channel', this.channel);
       if (this.snrLabels) q.set('snr_labels', 'true');
       if (this.includeClients) q.set('include_clients', 'true');
       if (this.includeUnknown) q.set('include_unknown_nodes', 'true');
@@ -75,6 +89,7 @@ function networkControls() {
       const q = new URLSearchParams();
       q.set('start', localToUtc(this.start));
       q.set('end', localToUtc(this.end));
+      if (this.channel) q.set('channel', this.channel);
       if (this.includeClients) q.set('include_clients', 'true');
       if (this.includeUnknown) q.set('include_unknown_nodes', 'true');
       return '/api/geojson/network?' + q;
@@ -115,6 +130,7 @@ function networkControls() {
         u.searchParams.delete('end');
       }
       for (const [k, v] of Object.entries({
+        channel: this.channel,
         snr_labels: this.snrLabels ? 'true' : '',
         include_clients: this.includeClients ? 'true' : '',
         include_unknown_nodes: this.includeUnknown ? 'true' : '',

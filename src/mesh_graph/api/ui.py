@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from starlette.templating import Jinja2Templates
 
 from mesh_graph.db import (
+    get_channels,
     get_dashboard_stats,
     get_links_for_nodes,
     get_links_for_trace,
@@ -18,6 +20,7 @@ from mesh_graph.db import (
     get_recent_traceroutes,
     get_traceroutes,
     get_traceroutes_for_node,
+    normalize_channel,
     parse_node_id,
 )
 from mesh_graph.graph.builder import compute_route_paths
@@ -48,6 +51,10 @@ def _geojson_url(request: Request, endpoint: str, defaults: dict) -> str:
             q.append("include_clients=true")
         if params.get("include_unknown_nodes") == "true":
             q.append("include_unknown_nodes=true")
+    if endpoint.startswith("/api/geojson/network") or endpoint.startswith("/api/geojson/node/"):
+        norm_ch = normalize_channel(params.get("channel"))
+        if norm_ch is not None:
+            q.append(f"channel={quote(norm_ch, safe='')}")
     return f"{endpoint}?{'&'.join(q)}"
 
 
@@ -72,9 +79,13 @@ def _get_db(request: Request):
 
 
 def _group_node_connections(
-    db, nid: int, start_ts: Optional[int], end_ts: Optional[int]
+    db,
+    nid: int,
+    start_ts: Optional[int],
+    end_ts: Optional[int],
+    channel: Optional[str] = None,
 ) -> list[dict]:
-    rows = get_links_for_nodes(db, [nid], start_ts=start_ts, end_ts=end_ts)
+    rows = get_links_for_nodes(db, [nid], start_ts=start_ts, end_ts=end_ts, channel=channel)
     groups: dict[tuple[int, str], dict] = {}
     for row in rows:
         if isinstance(row["link_start"], int) and row["link_start"] == nid:
@@ -169,12 +180,15 @@ def dashboard(request: Request):
 
 @router.get("/network", response_class=HTMLResponse)
 def network_page(request: Request):
+    db = _get_db(request)
     default_start, default_end = _default_time_bounds()
     geojson_url = _geojson_url(
         request,
         "/api/geojson/network",
         {"start": default_start, "end": default_end},
     )
+    channels = get_channels(db)
+    selected_channel = normalize_channel(request.query_params.get("channel"))
     return templates.TemplateResponse(
         request,
         "network.html",
@@ -182,6 +196,8 @@ def network_page(request: Request):
             "default_start": default_start,
             "default_end": default_end,
             "geojson_url": geojson_url,
+            "channels": channels,
+            "selected_channel": selected_channel,
         },
     )
 
@@ -230,6 +246,7 @@ def nodes_partial(
 def node_detail(
     request: Request,
     node_id: str,
+    channel: Optional[str] = Query(default=None),
 ):
     db = _get_db(request)
     try:
@@ -237,11 +254,15 @@ def node_detail(
     except ValueError:
         raise HTTPException(status_code=404, detail=f"Invalid node ID: {node_id!r}")
 
+    norm_channel = normalize_channel(channel)
+    channels = get_channels(db)
     node_info = get_node(db, nid)
-    recent_traces = [dict(r) for r in get_traceroutes_for_node(db, nid)]
+    recent_traces = [dict(r) for r in get_traceroutes_for_node(db, nid, channel=norm_channel)]
     default_start, default_end = _default_time_bounds()
     start_ts, end_ts = parse_time_bounds(default_start, default_end)
-    connections = _group_node_connections(db, nid, start_ts=start_ts, end_ts=end_ts)
+    connections = _group_node_connections(
+        db, nid, start_ts=start_ts, end_ts=end_ts, channel=norm_channel
+    )
     geojson_url = _geojson_url(
         request,
         f"/api/geojson/node/{node_id_str(nid)}",
@@ -260,6 +281,8 @@ def node_detail(
             "default_start": default_start,
             "default_end": default_end,
             "geojson_url": geojson_url,
+            "channels": channels,
+            "selected_channel": norm_channel,
         },
     )
 
@@ -269,13 +292,21 @@ def traceroutes_page(
     request: Request,
     from_node: Optional[str] = Query(default=None, alias="from"),
     to_node: Optional[str] = Query(default=None, alias="to"),
+    channel: Optional[str] = Query(default=None),
     after: Optional[int] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
 ):
     db = _get_db(request)
+    norm_channel = normalize_channel(channel)
+    channels = get_channels(db)
 
     rows, next_cursor = get_traceroutes(
-        db, cursor=after, limit=limit, from_search=from_node, to_search=to_node
+        db,
+        cursor=after,
+        limit=limit,
+        from_search=from_node,
+        to_search=to_node,
+        channel=norm_channel,
     )
 
     return templates.TemplateResponse(
@@ -286,6 +317,8 @@ def traceroutes_page(
             "next_cursor": next_cursor,
             "from_id": from_node,
             "to_id": to_node,
+            "channel": norm_channel,
+            "channels": channels,
         },
     )
 
@@ -295,13 +328,20 @@ def traceroutes_partial(
     request: Request,
     from_node: Optional[str] = Query(default=None, alias="from"),
     to_node: Optional[str] = Query(default=None, alias="to"),
+    channel: Optional[str] = Query(default=None),
     after: Optional[int] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
 ):
     db = _get_db(request)
+    norm_channel = normalize_channel(channel)
 
     rows, next_cursor = get_traceroutes(
-        db, cursor=after, limit=limit, from_search=from_node, to_search=to_node
+        db,
+        cursor=after,
+        limit=limit,
+        from_search=from_node,
+        to_search=to_node,
+        channel=norm_channel,
     )
 
     return templates.TemplateResponse(
@@ -312,6 +352,7 @@ def traceroutes_partial(
             "next_cursor": next_cursor,
             "from_id": from_node,
             "to_id": to_node,
+            "channel": norm_channel,
         },
     )
 
@@ -323,7 +364,7 @@ def traceroute_detail(
 ):
     db = _get_db(request)
     trace_info = db.execute(
-        "SELECT t.trace_id, t.from_id, t.to_id, t.first_seen_ts, "
+        "SELECT t.trace_id, t.from_id, t.to_id, t.first_seen_ts, t.channel_id, "
         "nf.short_name AS from_short_name, nf.long_name AS from_long_name, "
         "nt.short_name AS to_short_name, nt.long_name AS to_long_name "
         "FROM traceroute t "
@@ -362,8 +403,12 @@ def routes_page(
     request: Request,
     from_node: Optional[str] = Query(default=None, alias="from"),
     to_node: Optional[str] = Query(default=None, alias="to"),
+    channel: Optional[str] = Query(default=None),
 ):
+    db = _get_db(request)
     default_start, default_end = _default_time_bounds()
+    channels = get_channels(db)
+    selected_channel = normalize_channel(channel)
     return templates.TemplateResponse(
         request,
         "routes.html",
@@ -372,6 +417,8 @@ def routes_page(
             "default_end": default_end,
             "from_id": from_node,
             "to_id": to_node,
+            "channels": channels,
+            "selected_channel": selected_channel,
         },
     )
 
@@ -384,6 +431,7 @@ def routes_max_count(
     start: Optional[str] = Query(default=None),
     end: Optional[str] = Query(default=None),
     direction: Literal["both", "out", "in"] = Query(default="both"),
+    channel: Optional[str] = Query(default=None),
 ):
     if not from_node or not to_node:
         return {"max_frequency": 0, "total_paths": 0, "path_frequencies": []}
@@ -407,6 +455,7 @@ def routes_max_count(
         start_ts=start_ts,
         end_ts=end_ts,
         direction=direction,
+        channel=normalize_channel(channel),
     )
 
     if not path_counts:

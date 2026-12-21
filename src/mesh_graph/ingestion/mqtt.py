@@ -11,12 +11,27 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from google.protobuf import json_format
 from meshtastic.protobuf import config_pb2, mesh_pb2, mqtt_pb2
 
-from mesh_graph.db import get_connection, record_trace_uplink, upsert_node, upsert_position
+from mesh_graph.db import (
+    get_connection,
+    record_trace_uplink,
+    upsert_node,
+    upsert_node_map_report,
+    upsert_position,
+)
 from mesh_graph.ingestion.base import DataSource
 
 logger = logging.getLogger(__name__)
 
 UNK_SNR = -128
+
+
+def _enum_name(enum_wrapper, val: int, *, skip_zero: bool = False) -> Optional[str]:
+    if skip_zero and not val:
+        return None
+    try:
+        return enum_wrapper.Name(val)
+    except ValueError:
+        return None
 
 
 class MQTTDataSource(DataSource):
@@ -124,10 +139,14 @@ class MQTTDataSource(DataSource):
         portnum = decoded.get("portnum", "")
 
         via = int(se.gateway_id[1:], 16) if se.gateway_id.startswith("!") else None
+        channel_id = (se.channel_id or "").strip() or None
+        via_mqtt = bool(getattr(mp, "via_mqtt", False))
 
         if portnum == "TRACEROUTE_APP":
             try:
-                self._handle_traceroute(conn, as_dict, via)
+                self._handle_traceroute(
+                    conn, as_dict, via, channel_id=channel_id, via_mqtt=via_mqtt
+                )
             except Exception as exc:
                 logger.warning("Error processing TRACEROUTE_APP: %s", exc)
 
@@ -204,9 +223,31 @@ class MQTTDataSource(DataSource):
         if not nodenum:
             logger.debug("MapReport has no sender; skipping")
             return
+        if not mp.decoded.payload:
+            return
 
         mr = mqtt_pb2.MapReport()
         mr.ParseFromString(mp.decoded.payload)
+
+        modem_preset = _enum_name(
+            config_pb2.Config.LoRaConfig.ModemPreset, mr.modem_preset, skip_zero=False
+        )
+        region = _enum_name(config_pb2.Config.LoRaConfig.RegionCode, mr.region, skip_zero=True)
+        hw_model = _enum_name(mesh_pb2.HardwareModel, mr.hw_model, skip_zero=True)
+        role = _enum_name(config_pb2.Config.DeviceConfig.Role, mr.role, skip_zero=False) or "CLIENT"
+        long_name = (mr.long_name or "").strip() or None
+        short_name = (mr.short_name or "").strip() or None
+
+        upsert_node_map_report(
+            conn,
+            nodenum,
+            long_name=long_name,
+            short_name=short_name,
+            role=role,
+            modem_preset=modem_preset,
+            region=region,
+            hw_model=hw_model,
+        )
 
         if mr.position_precision == 0:
             return
@@ -229,6 +270,8 @@ class MQTTDataSource(DataSource):
         conn: sqlite3.Connection,
         packet: dict,
         via: Optional[int],
+        channel_id: Optional[str] = None,
+        via_mqtt: Optional[bool] = None,
     ) -> None:
         p = packet
         route_discovery = mesh_pb2.RouteDiscovery()
@@ -246,8 +289,10 @@ class MQTTDataSource(DataSource):
 
         with conn:
             conn.execute(
-                "INSERT OR IGNORE INTO traceroute (trace_id, from_id, to_id) VALUES (?,?,?)",
-                (trace_id, from_id, to_id),
+                "INSERT INTO traceroute (trace_id, from_id, to_id, channel_id) VALUES (?,?,?,?) "
+                "ON CONFLICT(from_id, trace_id, to_id) DO UPDATE SET "
+                "channel_id = COALESCE(traceroute.channel_id, excluded.channel_id)",
+                (trace_id, from_id, to_id, channel_id),
             )
         if via is not None:
             is_reply = trace_direction == "REPLY"
@@ -267,6 +312,8 @@ class MQTTDataSource(DataSource):
                 prev_node=prev_node,
                 hop_start=hop_start,
                 hop_limit=hop_limit,
+                channel_id=channel_id,
+                via_mqtt=via_mqtt,
             )
 
         outbound_edges = self._build_outbound_edges(

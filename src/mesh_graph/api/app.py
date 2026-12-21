@@ -13,11 +13,13 @@ from mesh_graph.api.cache import TTLCache, cache_key
 from mesh_graph.api.models import NodeOut, TracerouteOut
 from mesh_graph.config import ObservabilityConfig
 from mesh_graph.db import (
+    get_channels,
     get_max_link_ts,
     get_max_link_ts_for_node,
     get_max_ts_for_trace,
     get_nodes,
     get_traceroutes,
+    normalize_channel,
     parse_node_id,
 )
 from mesh_graph.graph.builder import (
@@ -39,6 +41,7 @@ _NETWORK_GRAPH_QUERY_PARAMS = {
     "include_unknown_nodes",
     "include_clients",
     "clickable",
+    "channel",
 }
 _TRACE_GRAPH_QUERY_PARAMS = {
     "format",
@@ -57,6 +60,7 @@ _NODE_GRAPH_QUERY_PARAMS = {
     "depth",
     "clickable",
     "shortest_path",
+    "channel",
 }
 
 
@@ -146,7 +150,9 @@ def create_app(
         include_unknown_nodes: bool = Query(default=False),
         include_clients: bool = Query(default=False),
         clickable: bool = Query(default=False),
+        channel: Optional[str] = Query(default=None),
     ):
+        norm_channel = normalize_channel(channel)
         with traced_span(
             "api.graph.network",
             warn_ms=5000,
@@ -155,6 +161,7 @@ def create_app(
                 "snr_labels": snr_labels,
                 "include_unknown_nodes": include_unknown_nodes,
                 "include_clients": include_clients,
+                "channel": norm_channel,
             },
         ):
             _reject_unknown_query_params(request, _NETWORK_GRAPH_QUERY_PARAMS)
@@ -168,7 +175,7 @@ def create_app(
             cache_ttl = 3600 if end_is_past else 60
 
             with traced_span("cache.version_query", warn_ms=10):
-                max_ts = get_max_link_ts(db, start_ts=start_ts, end_ts=end_ts)
+                max_ts = get_max_link_ts(db, start_ts=start_ts, end_ts=end_ts, channel=norm_channel)
 
             ck = cache_key(
                 endpoint="network",
@@ -179,6 +186,7 @@ def create_app(
                 include_unknown_nodes=include_unknown_nodes,
                 include_clients=include_clients,
                 clickable=clickable,
+                channel=norm_channel,
                 format=format,
                 layout="sfdp",
             )
@@ -193,6 +201,7 @@ def create_app(
                     include_unknown_nodes=include_unknown_nodes,
                     include_clients=include_clients,
                     clickable=clickable,
+                    channel=norm_channel,
                 ),
                 ck,
                 cache_ttl,
@@ -295,7 +304,9 @@ def create_app(
         depth: int = Query(default=1, ge=1, le=10),
         clickable: bool = Query(default=False),
         shortest_path: bool = Query(default=False),
+        channel: Optional[str] = Query(default=None),
     ):
+        norm_channel = normalize_channel(channel)
         with traced_span(
             "api.graph.node",
             warn_ms=5000,
@@ -304,6 +315,7 @@ def create_app(
                 "direction": direction,
                 "depth": depth,
                 "shortest_path": shortest_path,
+                "channel": norm_channel,
             },
         ):
             _reject_unknown_query_params(request, _NODE_GRAPH_QUERY_PARAMS)
@@ -322,7 +334,9 @@ def create_app(
 
             if use_version_key:
                 with traced_span("cache.version_query", warn_ms=10):
-                    max_ts = get_max_link_ts_for_node(db, nid, start_ts=start_ts, end_ts=end_ts)
+                    max_ts = get_max_link_ts_for_node(
+                        db, nid, start_ts=start_ts, end_ts=end_ts, channel=norm_channel
+                    )
                 ck = cache_key(
                     endpoint="node",
                     nid=nid,
@@ -332,6 +346,7 @@ def create_app(
                     depth=depth,
                     clickable=clickable,
                     shortest_path=shortest_path,
+                    channel=norm_channel,
                     format=format,
                     layout="dot",
                     max_ts=max_ts,
@@ -347,6 +362,7 @@ def create_app(
                     depth=depth,
                     clickable=clickable,
                     shortest_path=shortest_path,
+                    channel=norm_channel,
                     format=format,
                     layout="dot",
                 )
@@ -364,6 +380,7 @@ def create_app(
                     depth=depth,
                     clickable=clickable,
                     shortest_path=shortest_path,
+                    channel=norm_channel,
                 ),
                 ck,
                 cache_ttl,
@@ -383,8 +400,10 @@ def create_app(
         min_count: int = Query(default=0, ge=0),
         direction: Literal["both", "out", "in"] = Query(default="both"),
         clickable: bool = Query(default=False),
+        channel: Optional[str] = Query(default=None),
     ):
-        with traced_span("api.graph.routes", warn_ms=5000):
+        norm_channel = normalize_channel(channel)
+        with traced_span("api.graph.routes", warn_ms=5000, attributes={"channel": norm_channel}):
             if format not in _MEDIA_TYPES:
                 raise HTTPException(status_code=400, detail=f"Unsupported format '{format}'")
             if not from_node or not to_node:
@@ -408,9 +427,11 @@ def create_app(
             if end_is_past:
                 with traced_span("cache.version_query", warn_ms=10):
                     max_ts_a = get_max_link_ts_for_node(
-                        db, from_id, start_ts=start_ts, end_ts=end_ts
+                        db, from_id, start_ts=start_ts, end_ts=end_ts, channel=norm_channel
                     )
-                    max_ts_b = get_max_link_ts_for_node(db, to_id, start_ts=start_ts, end_ts=end_ts)
+                    max_ts_b = get_max_link_ts_for_node(
+                        db, to_id, start_ts=start_ts, end_ts=end_ts, channel=norm_channel
+                    )
                     max_ts = max(max_ts_a, max_ts_b)
                 ck = cache_key(
                     endpoint="routes",
@@ -421,6 +442,7 @@ def create_app(
                     min_count=min_count,
                     direction=direction,
                     clickable=clickable,
+                    channel=norm_channel,
                     format=format,
                     layout="dot",
                     max_ts=max_ts,
@@ -436,6 +458,7 @@ def create_app(
                     min_count=min_count,
                     direction=direction,
                     clickable=clickable,
+                    channel=norm_channel,
                     format=format,
                     layout="dot",
                 )
@@ -453,6 +476,7 @@ def create_app(
                     min_count=min_count,
                     direction=direction,
                     clickable=clickable,
+                    channel=norm_channel,
                 ),
                 ck,
                 cache_ttl,
@@ -460,6 +484,10 @@ def create_app(
                 layout_prog="dot",
                 span_name="graph.build_routes_graph",
             )
+
+    @app.get("/api/channels", response_model=List[str])
+    def list_channels():
+        return get_channels(db)
 
     @app.get("/api/nodes", response_model=List[NodeOut])
     def list_nodes(
@@ -484,9 +512,15 @@ def create_app(
         ),
         from_node: Optional[str] = Query(default=None, alias="from"),
         to_node: Optional[str] = Query(default=None, alias="to"),
+        channel: Optional[str] = Query(default=None),
     ):
         rows, _next = get_traceroutes(
-            db, cursor=after, limit=limit, from_search=from_node, to_search=to_node
+            db,
+            cursor=after,
+            limit=limit,
+            from_search=from_node,
+            to_search=to_node,
+            channel=normalize_channel(channel),
         )
         return [dict(r) for r in rows]
 

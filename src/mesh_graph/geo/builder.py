@@ -270,14 +270,15 @@ def build_network_geojson(
     end_ts: Optional[int] = None,
     include_clients: bool = False,
     include_unknown: bool = False,
+    channel: Optional[str] = None,
 ) -> dict:
     """Build a GeoJSON FeatureCollection for the network view."""
     with traced_span(
         "geo.build_network_geojson",
         warn_ms=2000,
-        attributes={"start_ts": start_ts, "end_ts": end_ts},
+        attributes={"start_ts": start_ts, "end_ts": end_ts, "channel": channel},
     ) as span:
-        rows = get_links_for_network(conn, start_ts=start_ts, end_ts=end_ts)
+        rows = get_links_for_network(conn, start_ts=start_ts, end_ts=end_ts, channel=channel)
 
         # Collect integer node IDs and build adjacency for approximation
         node_ids: set[int] = set()
@@ -802,6 +803,7 @@ def build_node_geojson(
     direction: str = "both",
     depth: int = 1,
     shortest_path: bool = False,
+    channel: Optional[str] = None,
 ) -> dict:
     """Build a GeoJSON FeatureCollection for a node neighborhood."""
     with traced_span(
@@ -812,6 +814,7 @@ def build_node_geojson(
             "direction": direction,
             "depth": depth,
             "shortest_path": shortest_path,
+            "channel": channel,
         },
     ) as span:
         if direction not in {"inbound", "outbound", "both", "network"}:
@@ -837,6 +840,7 @@ def build_node_geojson(
                 end_ts=end_ts,
                 direction=sql_direction,
                 exclude_string_nodes=True,
+                channel=channel,
             )
             all_rows.extend(new_rows)
             next_frontier: set[int] = set()

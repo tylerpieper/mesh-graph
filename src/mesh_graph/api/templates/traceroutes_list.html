@@ -4,18 +4,32 @@
 <h1>Traceroutes</h1>
 
 <div class="controls">
+  <label>Channel
+    <select name="channel"
+            hx-get="/traceroutes/partial" hx-trigger="change"
+            hx-target="#trace-table" hx-push-url="true" hx-indicator="#trace-spinner"
+            hx-include="[name='from'],[name='to']">
+      <option value="">All channels</option>
+      {% for ch in channels %}
+      <option value="{{ ch }}" {% if channel == ch %}selected{% endif %}>{{ ch }}</option>
+      {% endfor %}
+      {% if channel and channel not in channels %}
+      <option value="{{ channel }}" selected>{{ channel }}</option>
+      {% endif %}
+    </select>
+  </label>
   <label>From
     <input type="search" placeholder="!aabbccdd or Name" name="from"
            hx-get="/traceroutes/partial" hx-trigger="input changed delay:300ms"
            hx-target="#trace-table" hx-push-url="true" hx-indicator="#trace-spinner"
-           hx-include="[name='to']"
+           hx-include="[name='to'],[name='channel']"
            {% if from_id %}value="{{ from_id }}"{% endif %}>
   </label>
   <label>To
     <input type="search" placeholder="!aabbccdd or Name" name="to"
            hx-get="/traceroutes/partial" hx-trigger="input changed delay:300ms"
            hx-target="#trace-table" hx-push-url="true" hx-indicator="#trace-spinner"
-           hx-include="[name='from']"
+           hx-include="[name='from'],[name='channel']"
            {% if to_id %}value="{{ to_id }}"{% endif %}>
   </label>
   <span id="trace-spinner" class="htmx-indicator spinner" style="position:static;display:none;margin:0;"></span>

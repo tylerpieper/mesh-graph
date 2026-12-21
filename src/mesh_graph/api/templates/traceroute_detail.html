@@ -5,6 +5,9 @@
   <div class="detail-header">
     <h1>Traceroute {{ trace_id }}</h1>
     {% if trace_info %}
+    {% if trace_info.channel_id %}
+    <span class="channel-badge">{{ trace_info.channel_id }}</span>
+    {% endif %}
     {% from "partials/trace_macros.html" import node_display_name %}
     <span class="meta">
       <a href="/nodes/!{{ '%08x' % trace_info.from_id }}" class="node-id">{{ node_display_name(trace_info.from_id, trace_info.from_long_name, trace_info.from_short_name) }}</a>
@@ -40,6 +43,7 @@
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.zoomIn()" title="Zoom In">+</button>
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.zoomOut()" title="Zoom Out">-</button>
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.reset()" title="Reset Zoom">↺</button>
+      <a :href="graphUrl" target="_blank" rel="noopener" title="Open SVG in new tab">↗</a>
     </div>
     <object x-ref="graphObj" :data="graphUrl" type="image/svg+xml"
             @load="loading = false; initPanZoom($el)" @error="loading = false"

@@ -32,14 +32,18 @@ def insert_link(
     link_end_position_id=None,
     link_start_position_received_ts=None,
     link_end_position_received_ts=None,
+    channel_id=None,
 ):
     now = int(time.time())
     ts = ts if ts is not None else now
     first_seen_ts = first_seen_ts if first_seen_ts is not None else ts
     with db:
         db.execute(
-            "INSERT OR IGNORE INTO traceroute (trace_id, from_id, to_id, first_seen_ts) VALUES (?,?,?,?)",
-            (trace_id, from_id, to_id, first_seen_ts),
+            "INSERT INTO traceroute (trace_id, from_id, to_id, first_seen_ts, channel_id) "
+            "VALUES (?,?,?,?,?) "
+            "ON CONFLICT(from_id, trace_id, to_id) DO UPDATE SET "
+            "channel_id = COALESCE(traceroute.channel_id, excluded.channel_id)",
+            (trace_id, from_id, to_id, first_seen_ts, channel_id),
         )
         db.execute(
             "INSERT OR IGNORE INTO traceroute_link "

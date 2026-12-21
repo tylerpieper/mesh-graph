@@ -11,6 +11,9 @@ class NodeOut(BaseModel):
     short_name: Optional[str]
     role: Optional[str]
     last_seen_ts: Optional[int]
+    modem_preset: Optional[str] = None
+    region: Optional[str] = None
+    hw_model: Optional[str] = None
 
 
 class TracerouteOut(BaseModel):
@@ -18,6 +21,7 @@ class TracerouteOut(BaseModel):
     from_id: int
     to_id: int
     first_seen_ts: Optional[int]
+    channel_id: Optional[str] = None
     reached_dest: Optional[bool] = None
     reply_heard: Optional[bool] = None
     reached_origin: Optional[bool] = None

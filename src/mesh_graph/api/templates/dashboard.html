@@ -22,6 +22,7 @@
         <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.zoomIn()" title="Zoom In">+</button>
         <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.zoomOut()" title="Zoom Out">-</button>
         <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.reset()" title="Reset Zoom">↺</button>
+        <a :href="graphUrl" target="_blank" rel="noopener" title="Open SVG in new tab">↗</a>
       </div>
       <object x-ref="graphObj" :data="graphUrl" type="image/svg+xml"
               @load="loading = false; initPanZoom($el)" @error="loading = false"
@@ -50,11 +51,12 @@
     {% from "partials/trace_macros.html" import trace_status, node_display_name %}
     <h2 class="section-title">Recent Traceroutes</h2>
     <table>
-      <thead><tr><th>Trace ID</th><th>Status</th><th>From</th><th>To</th><th>First Seen</th></tr></thead>
+      <thead><tr><th>Trace ID</th><th>Channel</th><th>Status</th><th>From</th><th>To</th><th>First Seen</th></tr></thead>
       <tbody>
       {% for trace in recent_traces %}
         <tr>
           <td><a href="/traceroutes/{{ trace.trace_id }}">{{ trace.trace_id }}</a></td>
+          <td>{% if trace.channel_id %}<span class="channel-badge">{{ trace.channel_id }}</span>{% endif %}</td>
           <td style="text-align: center; font-size: 1.2em;">{{ trace_status(trace) }}</td>
           <td><a href="/nodes/!{{ '%08x' % trace.from_id }}" class="node-id">{{ node_display_name(trace.from_id, trace.from_long_name, trace.from_short_name) }}</a></td>
           <td><a href="/nodes/!{{ '%08x' % trace.to_id }}" class="node-id">{{ node_display_name(trace.to_id, trace.to_long_name, trace.to_short_name) }}</a></td>

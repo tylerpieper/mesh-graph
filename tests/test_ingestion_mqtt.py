@@ -67,6 +67,8 @@ def _make_traceroute_se(
     request_id=None,
     hop_start=None,
     hop_limit=None,
+    channel_id="LongFast",
+    via_mqtt=False,
 ):
     rd = mesh_pb2.RouteDiscovery()
     if route:
@@ -92,13 +94,15 @@ def _make_traceroute_se(
         mp.hop_start = hop_start
     if hop_limit is not None:
         mp.hop_limit = hop_limit
+    if via_mqtt:
+        mp.via_mqtt = True
     mp.decoded.CopyFrom(data)
     if request_id is not None:
         mp.decoded.request_id = request_id
 
     se = mqtt_pb2.ServiceEnvelope()
     se.packet.CopyFrom(mp)
-    se.channel_id = "LongFast"
+    se.channel_id = channel_id
     se.gateway_id = f"!{gateway_id:08x}"
     return se.SerializeToString()
 
@@ -597,3 +601,134 @@ def test_undecryptable_packet_does_not_raise(db, source):
     source.handle_message(db, payload)
     rows = get_links_for_network(db)
     assert len(rows) == 0
+
+
+# ---------------------------------------------------------------------------
+# Channel tagging & MapReport metadata
+# ---------------------------------------------------------------------------
+
+
+def test_traceroute_stores_channel_id_and_via_mqtt(db, source):
+    payload = _make_traceroute_se(channel_id="  MediumFast  ", via_mqtt=True)
+    source.handle_message(db, payload)
+    tr = db.execute("SELECT channel_id FROM traceroute WHERE trace_id = ?", (TRACE_ID,)).fetchone()
+    up = db.execute(
+        "SELECT channel_id, via_mqtt FROM traceroute_uplink WHERE trace_id = ?", (TRACE_ID,)
+    ).fetchone()
+    assert tr["channel_id"] == "MediumFast"
+    assert up["channel_id"] == "MediumFast"
+    assert up["via_mqtt"] == 1
+
+
+def test_traceroute_backfills_null_channel_id_without_overwriting(db, source):
+    # First ingest with blank channel_id -> stored as NULL
+    source.handle_message(db, _make_traceroute_se(channel_id="   "))
+    row1 = db.execute(
+        "SELECT channel_id FROM traceroute WHERE trace_id = ?", (TRACE_ID,)
+    ).fetchone()
+    assert row1["channel_id"] is None
+
+    # Second ingest with channel_id -> backfilled
+    source.handle_message(db, _make_traceroute_se(channel_id="MediumFast"))
+    row2 = db.execute(
+        "SELECT channel_id FROM traceroute WHERE trace_id = ?", (TRACE_ID,)
+    ).fetchone()
+    assert row2["channel_id"] == "MediumFast"
+
+    # Third ingest with different channel_id -> must NOT overwrite
+    source.handle_message(db, _make_traceroute_se(channel_id="LongFast"))
+    row3 = db.execute(
+        "SELECT channel_id FROM traceroute WHERE trace_id = ?", (TRACE_ID,)
+    ).fetchone()
+    assert row3["channel_id"] == "MediumFast"
+
+
+def _make_mapreport_se(
+    nodenum=FROM_ID,
+    gateway_id=GATEWAY_ID,
+    long_name="Map Node",
+    short_name="MN",
+    role=config_pb2.Config.DeviceConfig.Role.CLIENT,
+    modem_preset=config_pb2.Config.LoRaConfig.ModemPreset.MEDIUM_FAST,
+    region=config_pb2.Config.LoRaConfig.RegionCode.US,
+    hw_model=mesh_pb2.HardwareModel.TBEAM,
+    position_precision=24,
+    latitude_i=370000000,
+    longitude_i=-1220000000,
+):
+    mr = mqtt_pb2.MapReport()
+    mr.long_name = long_name
+    mr.short_name = short_name
+    mr.role = role
+    mr.modem_preset = modem_preset
+    mr.region = region
+    mr.hw_model = hw_model
+    mr.position_precision = position_precision
+    mr.latitude_i = latitude_i
+    mr.longitude_i = longitude_i
+
+    data = mesh_pb2.Data()
+    data.portnum = portnums_pb2.PortNum.MAP_REPORT_APP
+    data.payload = mr.SerializeToString()
+
+    mp = mesh_pb2.MeshPacket()
+    mp.id = 88801
+    setattr(mp, "from", nodenum)
+    mp.to = 0xFFFFFFFF
+    mp.decoded.CopyFrom(data)
+
+    se = mqtt_pb2.ServiceEnvelope()
+    se.packet.CopyFrom(mp)
+    se.channel_id = "MediumFast"
+    se.gateway_id = f"!{gateway_id:08x}"
+    return se.SerializeToString()
+
+
+def test_mapreport_persists_metadata_even_without_position(db, source):
+    payload = _make_mapreport_se(
+        nodenum=0xBBBB0001,
+        modem_preset=config_pb2.Config.LoRaConfig.ModemPreset.LONG_FAST,  # enum value 0
+        region=config_pb2.Config.LoRaConfig.RegionCode.UNSET,  # 0 -> None
+        hw_model=mesh_pb2.HardwareModel.UNSET,  # 0 -> None
+        position_precision=0,
+    )
+    source.handle_message(db, payload)
+    row = db.execute("SELECT * FROM nodes WHERE nodenum = ?", (0xBBBB0001,)).fetchone()
+    assert row is not None
+    assert row["long_name"] == "Map Node"
+    assert row["short_name"] == "MN"
+    assert row["modem_preset"] == "LONG_FAST"
+    assert row["region"] is None
+    assert row["hw_model"] is None
+    assert row["position_id"] is None
+
+
+def test_mapreport_does_not_overwrite_existing_nodeinfo(db, source):
+    source.handle_message(
+        db,
+        _make_nodeinfo_se(
+            nodenum=FROM_ID,
+            long_name="Authoritative Name",
+            short_name="AUTH",
+            role=config_pb2.Config.DeviceConfig.ROUTER,
+        ),
+    )
+    source.handle_message(
+        db,
+        _make_mapreport_se(
+            nodenum=FROM_ID,
+            long_name="Map Name",
+            short_name="MAP",
+            role=config_pb2.Config.DeviceConfig.CLIENT,
+            modem_preset=config_pb2.Config.LoRaConfig.ModemPreset.MEDIUM_FAST,
+            region=config_pb2.Config.LoRaConfig.RegionCode.US,
+            hw_model=mesh_pb2.HardwareModel.TBEAM,
+        ),
+    )
+    row = db.execute("SELECT * FROM nodes WHERE nodenum = ?", (FROM_ID,)).fetchone()
+    assert row["long_name"] == "Authoritative Name"
+    assert row["short_name"] == "AUTH"
+    assert row["role"] == "ROUTER"
+    assert row["modem_preset"] == "MEDIUM_FAST"
+    assert row["region"] == "US"
+    assert row["hw_model"] == "TBEAM"

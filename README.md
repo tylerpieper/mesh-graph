@@ -123,13 +123,37 @@ interactivity with no build step.
 | Page | Route | Description |
 |------|-------|-------------|
 | Dashboard | `GET /` | Stats, recent nodes, recent traceroutes, and live-updating 24h network graph |
-| Network | `GET /network` | Interactive network graph with time range, SNR labels, client/unknown toggles |
+| Network | `GET /network` | Interactive network graph with Channel, time range, SNR labels, client/unknown toggles |
 | Nodes | `GET /nodes` | Searchable list of known nodes with HTMX-driven partial updates |
-| Node Detail | `GET /nodes/{node_id}` | Node info, neighborhood graph (with depth/direction/time controls), connection table, and recent traceroutes |
-| Traceroutes | `GET /traceroutes` | Filterable list of traceroutes (by `from`/`to`) with HTMX partials |
-| Traceroute Detail | `GET /traceroutes/{trace_id}` | Trace graph (direction/communities toggles) and sortable link table with fast-path filter |
+| Node Detail | `GET /nodes/{node_id}` | Node info (including opportunistic `MapReport` modem preset/region/hardware when available), neighborhood graph (with Channel/depth/direction/time controls), connection table, and recent traceroutes |
+| Traceroutes | `GET /traceroutes` | Filterable list of traceroutes (by `channel`, `from`, `to`) with HTMX partials and channel badges |
+| Traceroute Detail | `GET /traceroutes/{trace_id}` | Trace graph (direction/communities toggles), channel badge when known, and sortable link table with fast-path filter |
+| Routes | `GET /routes` | Aggregated shortest-path routes between two nodes with Channel, direction, time range, and frequency controls |
 
 All graph pages render SVG inline via an `<object>` tag.
+
+## Channel Tagging & Limitations
+
+`mesh-graph` records the MQTT `ServiceEnvelope.channel_id` string on ingested
+traceroutes (`traceroute.channel_id`) and uplinks (`traceroute_uplink.channel_id`),
+and exposes an optional **Channel** filter across the UI and API.
+
+> **Important limitation (Channel vs. Modem Preset):** Per-packet MQTT
+> (`ServiceEnvelope.channel_id`) carries only the **channel name**, *not* the
+> LoRa modem preset or frequency slot. Meshes using default primary channel
+> names (for example `LongFast` vs. `MediumFast`) separate cleanly by
+> `channel_id`. However, two RF-disconnected meshes that reuse the same custom
+> channel name across different modem presets or frequency slots will still
+> share the same `channel_id`.
+
+Historical rows ingested before channel tagging have `channel_id = NULL`. They
+are still included when no `channel` filter is specified, and excluded when
+filtering by a specific channel.
+
+Node-level `modem_preset`, `region`, and `hw_model` values are stored
+opportunistically when a node publishes a `MAP_REPORT_APP` packet (without
+overwriting existing `NODEINFO_APP` identity fields or `POSITION_APP`
+positions), and are labeled as reported via MapReport on the Node Detail page.
 
 ## JSON API
 
@@ -137,10 +161,11 @@ All graph pages render SVG inline via an `<object>` tag.
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /api/nodes` | JSON list of known nodes, ordered by `last_seen_ts` descending |
-| `GET /api/traceroutes` | JSON list of recent traceroutes, ordered by `first_seen_ts` descending |
+| `GET /api/channels` | Sorted list of distinct non-null MQTT `channel_id` values seen on traceroutes |
+| `GET /api/nodes` | JSON list of known nodes (includes optional `modem_preset`, `region`, `hw_model` from `MapReport`), ordered by `last_seen_ts` descending |
+| `GET /api/traceroutes` | JSON list of recent traceroutes (includes optional `channel_id`), ordered by `first_seen_ts` descending |
 
-Both data endpoints support timestamp cursor pagination:
+Both `/api/nodes` and `/api/traceroutes` support timestamp cursor pagination:
 
 ```
 ?after=1711920000&limit=100
@@ -149,14 +174,23 @@ Both data endpoints support timestamp cursor pagination:
 - `after`: UNIX timestamp cursor (defaults to current time)
 - `limit`: max number of rows to return (`1..500`)
 
-`/api/traceroutes` also supports optional endpoint filters:
+`/api/traceroutes` also supports optional endpoint and channel filters:
 
 ```
-?from=!aabbccdd&to=!eeff0011
+?channel=MediumFast&from=!aabbccdd&to=!eeff0011
 ```
 
+- `channel`: exact MQTT `channel_id` match (omit or leave empty to include all channels and legacy `NULL` rows)
 - `from`: expected source node (`!xxxxxxxx`, plain hex, `0x` hex, or decimal)
 - `to`: expected destination node (same formats)
+
+### GeoJSON endpoints
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /api/geojson/network` | GeoJSON FeatureCollection for the network map (accepts `?start=`, `?end=`, `?channel=`, `?include_clients=`, `?include_unknown_nodes=`) |
+| `GET /api/geojson/node/{node_id}` | GeoJSON FeatureCollection for a node neighborhood (accepts `?start=`, `?end=`, `?channel=`, `?direction=`, `?depth=`, `?shortest_path=`) |
+| `GET /api/geojson/trace/{trace_id}` | GeoJSON FeatureCollection for a single traceroute (accepts `?from=`, `?to=`, `?date=`, `?direction=`) |
 
 ### Graph endpoints
 
@@ -167,13 +201,14 @@ All graph endpoints accept `?format=svg` (default), `?format=png`, or `?format=d
 | `GET /graph/network` | Collapsed directional graph focused on backbone nodes (ROUTER, ROUTER_LATE, CLIENT_BASE) |
 | `GET /graph/trace/{trace_id}` | Graph for a single traceroute, with uplink nodes labeled with relative receive times |
 | `GET /graph/node/{node_id}` | Collapsed neighborhood graph around a specific node |
+| `GET /graph/routes` | Aggregated shortest-path graph between `from` and `to` nodes |
 
 All graph endpoints accept `?clickable=true` to generate SVG with clickable node links.
 
-`/graph/network` and `/graph/node/{node_id}` accept optional time-range filters:
+`/graph/network`, `/graph/node/{node_id}`, and `/graph/routes` accept optional time-range and channel filters:
 
 ```
-?start=2024-01-01T00:00:00Z&end=2024-01-02T00:00:00Z
+?start=2024-01-01T00:00:00Z&end=2024-01-02T00:00:00Z&channel=MediumFast
 ```
 
 `/graph/network` also accepts:

@@ -8,10 +8,30 @@
     <span class="role-badge">{{ node_info.role or 'CLIENT' }}</span>
     <span class="meta">{{ node_info.long_name or '' }}{% if node_info.short_name %} ({{ node_info.short_name }}){% endif %}</span>
     <span class="meta">Last seen: <time class="ts-utc" datetime="{{ node_info.last_seen_ts | format_ts }}">{{ node_info.last_seen_ts | format_ts }}</time></span>
+    {% if node_info.modem_preset %}
+    <span class="meta">Modem preset (MapReport): <strong>{{ node_info.modem_preset }}</strong></span>
+    {% endif %}
+    {% if node_info.region %}
+    <span class="meta">Region (MapReport): <strong>{{ node_info.region }}</strong></span>
+    {% endif %}
+    {% if node_info.hw_model %}
+    <span class="meta">Hardware (MapReport): <strong>{{ node_info.hw_model }}</strong></span>
+    {% endif %}
     {% endif %}
   </div>
 
   <div class="controls">
+    <label>Channel
+      <select x-model="channel" @change="onChange()">
+        <option value="">All channels</option>
+        {% for ch in channels %}
+        <option value="{{ ch }}" {% if selected_channel == ch %}selected{% endif %}>{{ ch }}</option>
+        {% endfor %}
+        {% if selected_channel and selected_channel not in channels %}
+        <option value="{{ selected_channel }}" selected>{{ selected_channel }}</option>
+        {% endif %}
+      </select>
+    </label>
     <label>Depth
       <select x-model="depth" @change="onChange()">
         {% for d in range(1, 11) %}
@@ -50,6 +70,7 @@
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.zoomIn()" title="Zoom In">+</button>
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.zoomOut()" title="Zoom Out">-</button>
       <button type="button" @click="$refs.graphObj.__panZoom && $refs.graphObj.__panZoom.reset()" title="Reset Zoom">↺</button>
+      <a :href="graphUrl" target="_blank" rel="noopener" title="Open SVG in new tab">↗</a>
     </div>
     <object x-ref="graphObj" :data="graphUrl" type="image/svg+xml"
             @load="loading = false; initPanZoom($el)" @error="loading = false"
@@ -117,18 +138,19 @@
     {% from "partials/trace_macros.html" import trace_status, node_display_name %}
     <h2 class="section-title">Recent Traceroutes Involving This Node</h2>
     <table>
-      <thead><tr><th>Trace ID</th><th>Status</th><th>From</th><th>To</th><th>First Seen</th></tr></thead>
+      <thead><tr><th>Trace ID</th><th>Channel</th><th>Status</th><th>From</th><th>To</th><th>First Seen</th></tr></thead>
       <tbody>
       {% for trace in recent_traces %}
         <tr>
           <td><a href="/traceroutes/{{ trace.trace_id }}">{{ trace.trace_id }}</a></td>
+          <td>{% if trace.channel_id %}<span class="channel-badge">{{ trace.channel_id }}</span>{% endif %}</td>
           <td style="text-align: center; font-size: 1.2em;">{{ trace_status(trace) }}</td>
           <td><a href="/nodes/!{{ '%08x' % trace.from_id }}" class="node-id">{{ node_display_name(trace.from_id, trace.from_long_name, trace.from_short_name) }}</a></td>
           <td><a href="/nodes/!{{ '%08x' % trace.to_id }}" class="node-id">{{ node_display_name(trace.to_id, trace.to_long_name, trace.to_short_name) }}</a></td>
           <td><time class="ts-utc" datetime="{{ trace.first_seen_ts | format_ts }}">{{ trace.first_seen_ts | format_ts }}</time></td>
         </tr>
       {% else %}
-        <tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:1.5rem;">No traceroutes found for this node</td></tr>
+        <tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:1.5rem;">No traceroutes found for this node</td></tr>
       {% endfor %}
       </tbody>
     </table>
@@ -143,6 +165,7 @@ function nodeControls() {
   const connections = {{ connections | tojson }};
   var sortedConnections = connections.slice().sort(function(a, b) { return b.link_count - a.link_count; });
   return {
+    channel: p.get('channel') || '',
     depth: p.get('depth') || '1',
     direction: p.get('direction') || 'both',
     start: hasTimeInUrl ? utcToLocal(p.get('start')) : utcToLocal('{{ default_start }}'),
@@ -183,6 +206,7 @@ function nodeControls() {
       q.set('direction', this.direction);
       q.set('start', localToUtc(this.start));
       q.set('end', localToUtc(this.end));
+      if (this.channel) q.set('channel', this.channel);
       if (this.shortestPath) q.set('shortest_path', 'true');
       return '/graph/node/' + nodeId + '?' + q;
     },
@@ -192,6 +216,7 @@ function nodeControls() {
       q.set('direction', this.direction);
       q.set('start', localToUtc(this.start));
       q.set('end', localToUtc(this.end));
+      if (this.channel) q.set('channel', this.channel);
       if (this.shortestPath) q.set('shortest_path', 'true');
       return '/api/geojson/node/' + nodeId + '?' + q;
     },
@@ -231,6 +256,7 @@ function nodeControls() {
         u.searchParams.delete('end');
       }
       for (const [k, v] of Object.entries({
+        channel: this.channel,
         depth: this.depth,
         direction: this.direction,
         shortest_path: this.shortestPath ? 'true' : '',

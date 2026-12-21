@@ -27,7 +27,9 @@ def init_db(conn: sqlite3.Connection) -> None:
                 PRIMARY KEY (from_id, trace_id, to_id)
             )
         """)
+        _ensure_column(conn, "traceroute", "channel_id", "TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_traceroute_ts ON traceroute(first_seen_ts)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_traceroute_channel ON traceroute(channel_id)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS traceroute_link (
                 trace_id     INTEGER NOT NULL,
@@ -80,6 +82,9 @@ def init_db(conn: sqlite3.Connection) -> None:
         """)
         _ensure_column(conn, "nodes", "position_id", "INTEGER REFERENCES positions(id)")
         _ensure_column(conn, "nodes", "position_received_ts", "INTEGER")
+        _ensure_column(conn, "nodes", "modem_preset", "TEXT")
+        _ensure_column(conn, "nodes", "region", "TEXT")
+        _ensure_column(conn, "nodes", "hw_model", "TEXT")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_nodes_lookup ON nodes(last_seen_ts DESC, nodenum DESC)"
         )
@@ -99,10 +104,28 @@ def init_db(conn: sqlite3.Connection) -> None:
                 PRIMARY KEY (trace_id, from_id, to_id, uplink_id, is_reply, prev_node)
             )
         """)
+        _ensure_column(conn, "traceroute_uplink", "channel_id", "TEXT")
+        _ensure_column(conn, "traceroute_uplink", "via_mqtt", "BOOLEAN")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS traceroute_uplink_lookup "
             "ON traceroute_uplink(trace_id, from_id, to_id, ts, uplink_id)"
         )
+
+
+def normalize_channel(channel: Optional[str]) -> Optional[str]:
+    if channel is None:
+        return None
+    cleaned = channel.strip()
+    return cleaned or None
+
+
+def get_channels(conn: sqlite3.Connection) -> list[str]:
+    rows = conn.execute(
+        "SELECT DISTINCT channel_id FROM traceroute "
+        "WHERE channel_id IS NOT NULL AND channel_id != '' "
+        "ORDER BY channel_id ASC"
+    ).fetchall()
+    return [r["channel_id"] for r in rows]
 
 
 def upsert_node(
@@ -124,6 +147,39 @@ def upsert_node(
                 last_seen_ts = excluded.last_seen_ts
             """,
             (nodenum, long_name, short_name, role, int(time.time())),
+        )
+
+
+def upsert_node_map_report(
+    conn: sqlite3.Connection,
+    nodenum: int,
+    *,
+    long_name: Optional[str] = None,
+    short_name: Optional[str] = None,
+    role: Optional[str] = None,
+    modem_preset: Optional[str] = None,
+    region: Optional[str] = None,
+    hw_model: Optional[str] = None,
+) -> None:
+    now = int(time.time())
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO nodes (
+                nodenum, long_name, short_name, role,
+                modem_preset, region, hw_model, last_seen_ts
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(nodenum) DO UPDATE SET
+                long_name    = COALESCE(NULLIF(nodes.long_name, ''), excluded.long_name),
+                short_name   = COALESCE(NULLIF(nodes.short_name, ''), excluded.short_name),
+                role         = COALESCE(NULLIF(nodes.role, ''), excluded.role),
+                modem_preset = COALESCE(excluded.modem_preset, nodes.modem_preset),
+                region       = COALESCE(excluded.region, nodes.region),
+                hw_model     = COALESCE(excluded.hw_model, nodes.hw_model),
+                last_seen_ts = MAX(COALESCE(nodes.last_seen_ts, 0), excluded.last_seen_ts)
+            """,
+            (nodenum, long_name, short_name, role, modem_preset, region, hw_model, now),
         )
 
 
@@ -221,13 +277,27 @@ def record_trace_uplink(
     prev_node,
     hop_start: Optional[int] = None,
     hop_limit: Optional[int] = None,
+    channel_id: Optional[str] = None,
+    via_mqtt: Optional[bool] = None,
 ) -> None:
     with conn:
         conn.execute(
             "INSERT OR IGNORE INTO traceroute_uplink "
-            "(trace_id, from_id, to_id, uplink_id, is_reply, prev_node, hop_start, hop_limit) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (trace_id, from_id, to_id, uplink_id, is_reply, prev_node, hop_start, hop_limit),
+            "(trace_id, from_id, to_id, uplink_id, is_reply, prev_node, hop_start, hop_limit, "
+            "channel_id, via_mqtt) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                trace_id,
+                from_id,
+                to_id,
+                uplink_id,
+                is_reply,
+                prev_node,
+                hop_start,
+                hop_limit,
+                channel_id,
+                via_mqtt,
+            ),
         )
 
 
@@ -374,14 +444,16 @@ def get_nodes(
             params = [f"%{search}%", f"%{search}%"]
 
         query = (
-            f"SELECT nodenum, long_name, short_name, role, last_seen_ts FROM nodes "
+            f"SELECT nodenum, long_name, short_name, role, last_seen_ts, "
+            f"modem_preset, region, hw_model FROM nodes "
             f"WHERE {where} "
             f"ORDER BY last_seen_ts DESC, nodenum DESC LIMIT ?"
         )
         params.append(limit + 1)
     else:
         query = (
-            "SELECT nodenum, long_name, short_name, role, last_seen_ts FROM nodes "
+            "SELECT nodenum, long_name, short_name, role, last_seen_ts, "
+            "modem_preset, region, hw_model FROM nodes "
             "WHERE last_seen_ts <= ? "
             "ORDER BY last_seen_ts DESC, nodenum DESC LIMIT ?"
         )
@@ -431,13 +503,15 @@ def get_traceroutes(
     limit: int = 100,
     from_search: Optional[str] = None,
     to_search: Optional[str] = None,
+    channel: Optional[str] = None,
 ) -> tuple[list[sqlite3.Row], Optional[int]]:
     if cursor is None:
         cursor = int(time.time())
+    channel = normalize_channel(channel)
 
     params: list = [cursor]
     query = (
-        "SELECT t.trace_id, t.from_id, t.to_id, t.first_seen_ts, "
+        "SELECT t.trace_id, t.from_id, t.to_id, t.first_seen_ts, t.channel_id, "
         "nf.short_name AS from_short_name, nf.long_name AS from_long_name, "
         "nt.short_name AS to_short_name, nt.long_name AS to_long_name, "
         "EXISTS(SELECT 1 FROM traceroute_link tl WHERE tl.trace_id = t.trace_id AND tl.from_id = t.from_id AND tl.to_id = t.to_id AND tl.link_end = t.to_id AND tl.is_reply = 0) AS reached_dest, "
@@ -448,6 +522,10 @@ def get_traceroutes(
         "LEFT JOIN nodes nt ON t.to_id = nt.nodenum "
         "WHERE t.first_seen_ts <= ?"
     )
+    if channel is not None:
+        query += " AND t.channel_id = ?"
+        params.append(channel)
+
     if from_search and from_search.strip():
         clause, clause_params = _node_search_clause(from_search, "t.from_id", "nf")
         query += f" AND {clause}"
@@ -471,16 +549,21 @@ def get_traceroutes(
 
 def get_node(conn: sqlite3.Connection, nodenum: int) -> Optional[sqlite3.Row]:
     return conn.execute(
-        "SELECT nodenum, long_name, short_name, role, last_seen_ts FROM nodes WHERE nodenum = ?",
+        "SELECT nodenum, long_name, short_name, role, last_seen_ts, "
+        "modem_preset, region, hw_model FROM nodes WHERE nodenum = ?",
         (nodenum,),
     ).fetchone()
 
 
 def get_traceroutes_for_node(
-    conn: sqlite3.Connection, nodenum: int, limit: int = 20
+    conn: sqlite3.Connection,
+    nodenum: int,
+    limit: int = 20,
+    channel: Optional[str] = None,
 ) -> list[sqlite3.Row]:
-    return conn.execute(
-        "SELECT DISTINCT t.trace_id, t.from_id, t.to_id, t.first_seen_ts, "
+    channel = normalize_channel(channel)
+    query = (
+        "SELECT DISTINCT t.trace_id, t.from_id, t.to_id, t.first_seen_ts, t.channel_id, "
         "nf.short_name AS from_short_name, nf.long_name AS from_long_name, "
         "nt.short_name AS to_short_name, nt.long_name AS to_long_name, "
         "EXISTS(SELECT 1 FROM traceroute_link tlx WHERE tlx.trace_id = t.trace_id AND tlx.from_id = t.from_id AND tlx.to_id = t.to_id AND tlx.link_end = t.to_id AND tlx.is_reply = 0) AS reached_dest, "
@@ -491,23 +574,34 @@ def get_traceroutes_for_node(
         "AND t.from_id = tl.from_id AND t.to_id = tl.to_id "
         "LEFT JOIN nodes nf ON t.from_id = nf.nodenum "
         "LEFT JOIN nodes nt ON t.to_id = nt.nodenum "
-        "WHERE tl.link_start = ? OR tl.link_end = ? "
-        "ORDER BY t.first_seen_ts DESC LIMIT ?",
-        (nodenum, nodenum, limit),
-    ).fetchall()
+        "WHERE (tl.link_start = ? OR tl.link_end = ?)"
+    )
+    params: list = [nodenum, nodenum]
+    if channel is not None:
+        query += " AND t.channel_id = ?"
+        params.append(channel)
+    query += " ORDER BY t.first_seen_ts DESC LIMIT ?"
+    params.append(limit)
+    return conn.execute(query, params).fetchall()
 
 
 def get_recent_nodes(conn: sqlite3.Connection, limit: int = 10) -> list[sqlite3.Row]:
     return conn.execute(
-        "SELECT nodenum, long_name, short_name, role, last_seen_ts FROM nodes "
+        "SELECT nodenum, long_name, short_name, role, last_seen_ts, "
+        "modem_preset, region, hw_model FROM nodes "
         "ORDER BY last_seen_ts DESC, nodenum DESC LIMIT ?",
         (limit,),
     ).fetchall()
 
 
-def get_recent_traceroutes(conn: sqlite3.Connection, limit: int = 10) -> list[sqlite3.Row]:
-    return conn.execute(
-        "SELECT t.trace_id, t.from_id, t.to_id, t.first_seen_ts, "
+def get_recent_traceroutes(
+    conn: sqlite3.Connection,
+    limit: int = 10,
+    channel: Optional[str] = None,
+) -> list[sqlite3.Row]:
+    channel = normalize_channel(channel)
+    query = (
+        "SELECT t.trace_id, t.from_id, t.to_id, t.first_seen_ts, t.channel_id, "
         "nf.short_name AS from_short_name, nf.long_name AS from_long_name, "
         "nt.short_name AS to_short_name, nt.long_name AS to_long_name, "
         "EXISTS(SELECT 1 FROM traceroute_link tl WHERE tl.trace_id = t.trace_id AND tl.from_id = t.from_id AND tl.to_id = t.to_id AND tl.link_end = t.to_id AND tl.is_reply = 0) AS reached_dest, "
@@ -515,10 +609,15 @@ def get_recent_traceroutes(conn: sqlite3.Connection, limit: int = 10) -> list[sq
         "EXISTS(SELECT 1 FROM traceroute_link tl WHERE tl.trace_id = t.trace_id AND tl.from_id = t.from_id AND tl.to_id = t.to_id AND tl.link_end = t.from_id AND tl.is_reply = 1) AS reached_origin "
         "FROM traceroute t "
         "LEFT JOIN nodes nf ON t.from_id = nf.nodenum "
-        "LEFT JOIN nodes nt ON t.to_id = nt.nodenum "
-        "ORDER BY t.first_seen_ts DESC, t.trace_id DESC, t.from_id DESC, t.to_id DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
+        "LEFT JOIN nodes nt ON t.to_id = nt.nodenum"
+    )
+    params: list = []
+    if channel is not None:
+        query += " WHERE t.channel_id = ?"
+        params.append(channel)
+    query += " ORDER BY t.first_seen_ts DESC, t.trace_id DESC, t.from_id DESC, t.to_id DESC LIMIT ?"
+    params.append(limit)
+    return conn.execute(query, params).fetchall()
 
 
 def get_dashboard_stats(conn: sqlite3.Connection) -> dict:
@@ -539,20 +638,37 @@ def get_links_for_network(
     conn: sqlite3.Connection,
     start_ts: Optional[int] = None,
     end_ts: Optional[int] = None,
+    channel: Optional[str] = None,
 ) -> list[sqlite3.Row]:
+    channel = normalize_channel(channel)
     with traced_span(
         "db.get_links_for_network",
         warn_ms=500,
-        attributes={"db.start_ts": start_ts, "db.end_ts": end_ts},
+        attributes={"db.start_ts": start_ts, "db.end_ts": end_ts, "db.channel": channel},
     ) as span:
-        query = "SELECT * FROM traceroute_link WHERE 1=1"
         params: list = []
-        if start_ts is not None:
-            query += " AND ts >= ?"
-            params.append(start_ts)
-        if end_ts is not None:
-            query += " AND ts <= ?"
-            params.append(end_ts)
+        if channel is None:
+            query = "SELECT * FROM traceroute_link WHERE 1=1"
+            if start_ts is not None:
+                query += " AND ts >= ?"
+                params.append(start_ts)
+            if end_ts is not None:
+                query += " AND ts <= ?"
+                params.append(end_ts)
+        else:
+            query = (
+                "SELECT tl.* FROM traceroute_link tl "
+                "JOIN traceroute t ON tl.from_id = t.from_id "
+                "AND tl.trace_id = t.trace_id AND tl.to_id = t.to_id "
+                "WHERE t.channel_id = ?"
+            )
+            params.append(channel)
+            if start_ts is not None:
+                query += " AND tl.ts >= ?"
+                params.append(start_ts)
+            if end_ts is not None:
+                query += " AND tl.ts <= ?"
+                params.append(end_ts)
         rows = conn.execute(query, params).fetchall()
         span.set_attribute("db.row_count", len(rows))
         return rows
@@ -665,15 +781,32 @@ def get_links_for_node(
     node_id: int,
     start_ts: Optional[int] = None,
     end_ts: Optional[int] = None,
+    channel: Optional[str] = None,
 ) -> list[sqlite3.Row]:
-    query = "SELECT * FROM traceroute_link WHERE (link_start = ? OR link_end = ?)"
-    params: list = [node_id, node_id]
-    if start_ts is not None:
-        query += " AND ts >= ?"
-        params.append(start_ts)
-    if end_ts is not None:
-        query += " AND ts <= ?"
-        params.append(end_ts)
+    channel = normalize_channel(channel)
+    if channel is None:
+        query = "SELECT * FROM traceroute_link WHERE (link_start = ? OR link_end = ?)"
+        params: list = [node_id, node_id]
+        if start_ts is not None:
+            query += " AND ts >= ?"
+            params.append(start_ts)
+        if end_ts is not None:
+            query += " AND ts <= ?"
+            params.append(end_ts)
+    else:
+        query = (
+            "SELECT tl.* FROM traceroute_link tl "
+            "JOIN traceroute t ON tl.from_id = t.from_id "
+            "AND tl.trace_id = t.trace_id AND tl.to_id = t.to_id "
+            "WHERE (tl.link_start = ? OR tl.link_end = ?) AND t.channel_id = ?"
+        )
+        params = [node_id, node_id, channel]
+        if start_ts is not None:
+            query += " AND tl.ts >= ?"
+            params.append(start_ts)
+        if end_ts is not None:
+            query += " AND tl.ts <= ?"
+            params.append(end_ts)
     return conn.execute(query, params).fetchall()
 
 
@@ -684,9 +817,11 @@ def get_links_for_nodes(
     end_ts: Optional[int] = None,
     direction: str = "both",
     exclude_string_nodes: bool = False,
+    channel: Optional[str] = None,
 ) -> list[sqlite3.Row]:
     if not node_ids:
         return []
+    channel = normalize_channel(channel)
 
     with traced_span("db.get_links_for_nodes", warn_ms=500) as span:
         all_rows: list[sqlite3.Row] = []
@@ -696,20 +831,31 @@ def get_links_for_nodes(
             params: list = []
 
             if direction in ("outbound", "both"):
-                conditions.append(f"link_start IN ({placeholders})")
+                conditions.append(f"tl.link_start IN ({placeholders})")
                 params.extend(batch)
             if direction in ("inbound", "both"):
-                conditions.append(f"link_end IN ({placeholders})")
+                conditions.append(f"tl.link_end IN ({placeholders})")
                 params.extend(batch)
 
-            query = f"SELECT * FROM traceroute_link WHERE ({' OR '.join(conditions)})"
+            query = "SELECT tl.* FROM traceroute_link tl"
+            if channel is not None:
+                query += (
+                    " JOIN traceroute t ON tl.from_id = t.from_id "
+                    "AND tl.trace_id = t.trace_id AND tl.to_id = t.to_id"
+                )
+            query += f" WHERE ({' OR '.join(conditions)})"
+            if channel is not None:
+                query += " AND t.channel_id = ?"
+                params.append(channel)
             if exclude_string_nodes:
-                query += " AND typeof(link_start) = 'integer' AND typeof(link_end) = 'integer'"
+                query += (
+                    " AND typeof(tl.link_start) = 'integer' AND typeof(tl.link_end) = 'integer'"
+                )
             if start_ts is not None:
-                query += " AND ts >= ?"
+                query += " AND tl.ts >= ?"
                 params.append(start_ts)
             if end_ts is not None:
-                query += " AND ts <= ?"
+                query += " AND tl.ts <= ?"
                 params.append(end_ts)
 
             all_rows.extend(conn.execute(query, params).fetchall())
@@ -717,6 +863,7 @@ def get_links_for_nodes(
         span.set_attribute("db.row_count", len(all_rows))
         span.set_attribute("db.node_count", len(node_ids))
         span.set_attribute("db.direction", direction)
+        span.set_attribute("db.channel", channel)
         return all_rows
 
 
@@ -743,9 +890,26 @@ def get_max_link_ts(
     conn: sqlite3.Connection,
     start_ts: Optional[int] = None,
     end_ts: Optional[int] = None,
+    channel: Optional[str] = None,
 ) -> int:
-    clauses, params = _time_window(start_ts, end_ts)
-    return _max_ts(conn, "traceroute_link", clauses, params)
+    channel = normalize_channel(channel)
+    if channel is None:
+        clauses, params = _time_window(start_ts, end_ts)
+        return _max_ts(conn, "traceroute_link", clauses, params)
+    sql = (
+        "SELECT COALESCE(MAX(tl.ts), 0) FROM traceroute_link tl "
+        "JOIN traceroute t ON tl.from_id = t.from_id "
+        "AND tl.trace_id = t.trace_id AND tl.to_id = t.to_id "
+        "WHERE t.channel_id = ?"
+    )
+    params: list = [channel]
+    if start_ts is not None:
+        sql += " AND tl.ts >= ?"
+        params.append(start_ts)
+    if end_ts is not None:
+        sql += " AND tl.ts <= ?"
+        params.append(end_ts)
+    return conn.execute(sql, params).fetchone()[0]
 
 
 def get_max_link_ts_for_node(
@@ -753,11 +917,28 @@ def get_max_link_ts_for_node(
     nid: int,
     start_ts: Optional[int] = None,
     end_ts: Optional[int] = None,
+    channel: Optional[str] = None,
 ) -> int:
-    clauses = ["(link_start = ? OR link_end = ?)"]
-    params: list = [nid, nid]
-    tw_c, tw_p = _time_window(start_ts, end_ts)
-    return _max_ts(conn, "traceroute_link", clauses + tw_c, params + tw_p)
+    channel = normalize_channel(channel)
+    if channel is None:
+        clauses = ["(link_start = ? OR link_end = ?)"]
+        params: list = [nid, nid]
+        tw_c, tw_p = _time_window(start_ts, end_ts)
+        return _max_ts(conn, "traceroute_link", clauses + tw_c, params + tw_p)
+    sql = (
+        "SELECT COALESCE(MAX(tl.ts), 0) FROM traceroute_link tl "
+        "JOIN traceroute t ON tl.from_id = t.from_id "
+        "AND tl.trace_id = t.trace_id AND tl.to_id = t.to_id "
+        "WHERE (tl.link_start = ? OR tl.link_end = ?) AND t.channel_id = ?"
+    )
+    params = [nid, nid, channel]
+    if start_ts is not None:
+        sql += " AND tl.ts >= ?"
+        params.append(start_ts)
+    if end_ts is not None:
+        sql += " AND tl.ts <= ?"
+        params.append(end_ts)
+    return conn.execute(sql, params).fetchone()[0]
 
 
 def get_max_ts_for_trace(conn: sqlite3.Connection, trace_id: int) -> int:
@@ -772,7 +953,9 @@ def get_routes_links_between_nodes(
     node_b: int,
     start_ts: Optional[int] = None,
     end_ts: Optional[int] = None,
+    channel: Optional[str] = None,
 ) -> list[sqlite3.Row]:
+    channel = normalize_channel(channel)
     clauses = [
         "(a.link_start = ? OR a.link_end = ?)",
         "(b.link_start = ? OR b.link_end = ?)",
@@ -786,11 +969,21 @@ def get_routes_links_between_nodes(
         clauses.append("a.ts <= ? AND b.ts <= ?")
         params.extend([end_ts, end_ts])
 
+    join_traceroute = ""
+    if channel is not None:
+        join_traceroute = (
+            "JOIN traceroute t ON a.from_id = t.from_id "
+            "AND a.trace_id = t.trace_id AND a.to_id = t.to_id "
+        )
+        clauses.append("t.channel_id = ?")
+        params.append(channel)
+
     query = (
         "SELECT DISTINCT a.trace_id, a.from_id, a.to_id "
         "FROM traceroute_link a "
         "JOIN traceroute_link b "
         "ON a.trace_id = b.trace_id AND a.from_id = b.from_id AND a.to_id = b.to_id "
+        f"{join_traceroute}"
         f"WHERE {' AND '.join(clauses)}"
     )
 

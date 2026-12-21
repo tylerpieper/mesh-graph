@@ -12,6 +12,7 @@ from mesh_graph.db import (
     get_max_link_ts,
     get_max_link_ts_for_node,
     get_max_ts_for_trace,
+    normalize_channel,
     parse_node_id,
 )
 from mesh_graph.geo.builder import (
@@ -31,9 +32,10 @@ _NETWORK_GEOJSON_QUERY_PARAMS = {
     "end",
     "include_clients",
     "include_unknown_nodes",
+    "channel",
 }
 _TRACE_GEOJSON_QUERY_PARAMS = {"from", "to", "date", "direction"}
-_NODE_GEOJSON_QUERY_PARAMS = {"start", "end", "direction", "depth", "shortest_path"}
+_NODE_GEOJSON_QUERY_PARAMS = {"start", "end", "direction", "depth", "shortest_path", "channel"}
 
 
 def _reject_unknown_query_params(request: Request, allowed_params: set[str]) -> None:
@@ -86,13 +88,16 @@ def geojson_network(
     end: Optional[str] = Query(default=None),
     include_clients: bool = Query(default=False),
     include_unknown_nodes: bool = Query(default=False),
+    channel: Optional[str] = Query(default=None),
 ):
+    norm_channel = normalize_channel(channel)
     with traced_span(
         "api.geojson.network",
         warn_ms=5000,
         attributes={
             "include_clients": include_clients,
             "include_unknown_nodes": include_unknown_nodes,
+            "channel": norm_channel,
         },
     ):
         _reject_unknown_query_params(request, _NETWORK_GEOJSON_QUERY_PARAMS)
@@ -104,7 +109,7 @@ def geojson_network(
         cache_ttl = 3600 if end_is_past else 60
 
         with traced_span("cache.version_query", warn_ms=10):
-            max_ts = get_max_link_ts(db, start_ts=start_ts, end_ts=end_ts)
+            max_ts = get_max_link_ts(db, start_ts=start_ts, end_ts=end_ts, channel=norm_channel)
 
         key = cache_key(
             endpoint="geojson-network",
@@ -114,6 +119,7 @@ def geojson_network(
             max_ts=max_ts,
             include_clients=include_clients,
             include_unknown_nodes=include_unknown_nodes,
+            channel=norm_channel,
         )
         cache: TTLCache = request.app.state._geojson_cache
         return _build_geojson(
@@ -124,6 +130,7 @@ def geojson_network(
                 end_ts=end_ts,
                 include_clients=include_clients,
                 include_unknown=include_unknown_nodes,
+                channel=norm_channel,
             ),
             key,
             cache_ttl,
@@ -196,7 +203,9 @@ def geojson_node(
     direction: Literal["inbound", "outbound", "both", "network"] = Query(default="both"),
     depth: int = Query(default=1, ge=1, le=10),
     shortest_path: bool = Query(default=False),
+    channel: Optional[str] = Query(default=None),
 ):
+    norm_channel = normalize_channel(channel)
     with traced_span(
         "api.geojson.node",
         warn_ms=5000,
@@ -205,6 +214,7 @@ def geojson_node(
             "direction": direction,
             "depth": depth,
             "shortest_path": shortest_path,
+            "channel": norm_channel,
         },
     ):
         _reject_unknown_query_params(request, _NODE_GEOJSON_QUERY_PARAMS)
@@ -221,7 +231,9 @@ def geojson_node(
 
         if use_version_key:
             with traced_span("cache.version_query", warn_ms=10):
-                max_ts = get_max_link_ts_for_node(db, nid, start_ts=start_ts, end_ts=end_ts)
+                max_ts = get_max_link_ts_for_node(
+                    db, nid, start_ts=start_ts, end_ts=end_ts, channel=norm_channel
+                )
             key = cache_key(
                 endpoint="geojson-node",
                 nid=nid,
@@ -231,6 +243,7 @@ def geojson_node(
                 direction=direction,
                 depth=depth,
                 shortest_path=shortest_path,
+                channel=norm_channel,
                 max_ts=max_ts,
             )
             cache_ttl = 3600
@@ -243,6 +256,7 @@ def geojson_node(
                 direction=direction,
                 depth=depth,
                 shortest_path=shortest_path,
+                channel=norm_channel,
             )
             cache_ttl = 60
 
@@ -257,6 +271,7 @@ def geojson_node(
                 direction=direction,
                 depth=depth,
                 shortest_path=shortest_path,
+                channel=norm_channel,
             ),
             key,
             cache_ttl,

@@ -1,13 +1,24 @@
 import time
 
 from mesh_graph.db import (
+    get_channels,
     get_links_for_network,
     get_links_for_node,
+    get_links_for_nodes,
     get_links_for_trace,
+    get_max_link_ts,
+    get_max_link_ts_for_node,
+    get_node,
     get_node_attrs,
+    get_recent_traceroutes,
+    get_routes_links_between_nodes,
+    get_traceroutes,
+    get_traceroutes_for_node,
     get_uplinks_for_trace,
     init_db,
     upsert_node,
+    upsert_node_map_report,
+    upsert_position,
 )
 
 from .conftest import insert_link
@@ -318,3 +329,204 @@ def test_get_links_for_node_time_range(db):
     rows = get_links_for_node(db, node_id=0x01, start_ts=NOW - 60)
     assert len(rows) == 1
     assert rows[0]["trace_id"] == 2
+
+
+# --- channel tagging, migration, and filtering ---
+
+
+def test_init_db_upgrades_legacy_schema_in_place_without_losing_rows():
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    with conn:
+        conn.execute("""
+            CREATE TABLE traceroute (
+                trace_id INTEGER NOT NULL,
+                from_id  INTEGER NOT NULL,
+                to_id    INTEGER NOT NULL,
+                first_seen_ts INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                PRIMARY KEY (from_id, trace_id, to_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE traceroute_link (
+                trace_id     INTEGER NOT NULL,
+                from_id      INTEGER NOT NULL,
+                to_id        INTEGER NOT NULL,
+                ts           INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                link_start   NOT NULL,
+                link_end     NOT NULL,
+                snr          REAL,
+                is_reply     BOOLEAN NOT NULL DEFAULT 0,
+                is_fast_path BOOLEAN NOT NULL DEFAULT 0,
+                FOREIGN KEY (from_id, trace_id, to_id) REFERENCES traceroute,
+                PRIMARY KEY (trace_id, from_id, to_id, link_start, link_end, is_reply)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE nodes (
+                nodenum      INTEGER PRIMARY KEY,
+                long_name    TEXT,
+                short_name   TEXT,
+                role         TEXT,
+                last_seen_ts INTEGER DEFAULT (strftime('%s','now'))
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE traceroute_uplink (
+                trace_id  INTEGER NOT NULL,
+                from_id   INTEGER NOT NULL,
+                to_id     INTEGER NOT NULL,
+                uplink_id INTEGER NOT NULL,
+                ts        INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                hop_start INTEGER,
+                hop_limit INTEGER,
+                is_reply  BOOLEAN NOT NULL DEFAULT 0,
+                prev_node NOT NULL,
+                FOREIGN KEY (from_id, trace_id, to_id) REFERENCES traceroute,
+                PRIMARY KEY (trace_id, from_id, to_id, uplink_id, is_reply, prev_node)
+            )
+        """)
+        conn.execute(
+            "INSERT INTO traceroute (trace_id, from_id, to_id, first_seen_ts) VALUES (?,?,?,?)",
+            (500, 0x01, 0x02, PAST),
+        )
+        conn.execute(
+            "INSERT INTO traceroute_link (trace_id, from_id, to_id, ts, link_start, link_end) "
+            "VALUES (?,?,?,?,?,?)",
+            (500, 0x01, 0x02, PAST, 0x01, 0x02),
+        )
+        conn.execute(
+            "INSERT INTO nodes (nodenum, long_name, short_name, role, last_seen_ts) VALUES (?,?,?,?,?)",
+            (0x01, "Legacy", "LEG", "ROUTER", PAST),
+        )
+
+    init_db(conn)
+
+    tr_cols = {c["name"] for c in conn.execute("PRAGMA table_info(traceroute)").fetchall()}
+    up_cols = {c["name"] for c in conn.execute("PRAGMA table_info(traceroute_uplink)").fetchall()}
+    nd_cols = {c["name"] for c in conn.execute("PRAGMA table_info(nodes)").fetchall()}
+    idx_names = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='traceroute'"
+        ).fetchall()
+    }
+    assert "channel_id" in tr_cols
+    assert "idx_traceroute_channel" in idx_names
+    assert {"channel_id", "via_mqtt"}.issubset(up_cols)
+    assert {"modem_preset", "region", "hw_model"}.issubset(nd_cols)
+
+    # Legacy row preserved with NULL channel_id
+    legacy = conn.execute("SELECT * FROM traceroute WHERE trace_id = 500").fetchone()
+    assert legacy is not None
+    assert legacy["channel_id"] is None
+
+    # Insert a tagged trace on LongFast
+    insert_link(conn, 501, 0x01, 0x02, 0x01, 0x02, ts=NOW, channel_id="LongFast")
+
+    # Unfiltered returns both legacy NULL and tagged rows
+    assert {r["trace_id"] for r in get_links_for_network(conn)} == {500, 501}
+    rows_unfiltered, _ = get_traceroutes(conn)
+    assert {r["trace_id"] for r in rows_unfiltered} == {500, 501}
+
+    # Filtered excludes legacy NULL row
+    assert {r["trace_id"] for r in get_links_for_network(conn, channel="LongFast")} == {501}
+    rows_filtered, _ = get_traceroutes(conn, channel="LongFast")
+    assert {r["trace_id"] for r in rows_filtered} == {501}
+    assert get_channels(conn) == ["LongFast"]
+    conn.close()
+
+
+def test_get_channels_sorted_and_excludes_null_or_empty(db):
+    insert_link(db, 1, 0x01, 0x02, 0x01, 0x02, channel_id=None)
+    insert_link(db, 2, 0x01, 0x02, 0x01, 0x02, channel_id="")
+    insert_link(db, 3, 0x01, 0x02, 0x01, 0x02, channel_id="MediumFast")
+    insert_link(db, 4, 0x01, 0x02, 0x01, 0x02, channel_id="LongFast")
+    insert_link(db, 5, 0x01, 0x02, 0x01, 0x02, channel_id="LongFast")
+    assert get_channels(db) == ["LongFast", "MediumFast"]
+
+
+def test_channel_filtering_across_all_query_helpers(db):
+    insert_link(db, 1, 0x01, 0x02, 0x01, 0x02, ts=NOW - 30, channel_id="LongFast")
+    insert_link(db, 2, 0x01, 0x02, 0x01, 0x02, ts=NOW - 20, channel_id="MediumFast")
+    insert_link(db, 3, 0x03, 0x01, 0x03, 0x01, ts=NOW - 10, channel_id="MediumFast")
+    insert_link(db, 4, 0x01, 0x02, 0x01, 0x02, ts=NOW - 5, channel_id=None)
+
+    # get_links_for_network
+    assert {r["trace_id"] for r in get_links_for_network(db, channel="LongFast")} == {1}
+    assert {r["trace_id"] for r in get_links_for_network(db, channel="  ")} == {1, 2, 3, 4}
+
+    # get_links_for_node
+    assert {r["trace_id"] for r in get_links_for_node(db, 0x01, channel="MediumFast")} == {2, 3}
+    assert {r["trace_id"] for r in get_links_for_node(db, 0x01, channel="LongFast")} == {1}
+
+    # get_links_for_nodes
+    assert {r["trace_id"] for r in get_links_for_nodes(db, [0x01], channel="MediumFast")} == {2, 3}
+    assert {
+        r["trace_id"]
+        for r in get_links_for_nodes(db, [0x01], direction="inbound", channel="MediumFast")
+    } == {3}
+
+    # get_routes_links_between_nodes
+    assert {
+        r["trace_id"] for r in get_routes_links_between_nodes(db, 0x01, 0x02, channel="LongFast")
+    } == {1}
+    assert {
+        r["trace_id"] for r in get_routes_links_between_nodes(db, 0x01, 0x02, channel="MediumFast")
+    } == {2}
+    assert {r["trace_id"] for r in get_routes_links_between_nodes(db, 0x01, 0x02)} == {1, 2, 4}
+
+    # get_max_link_ts & get_max_link_ts_for_node
+    assert get_max_link_ts(db) == NOW - 5
+    assert get_max_link_ts(db, channel="LongFast") == NOW - 30
+    assert get_max_link_ts(db, channel="MediumFast") == NOW - 10
+    assert get_max_link_ts_for_node(db, 0x01) == NOW - 5
+    assert get_max_link_ts_for_node(db, 0x01, channel="LongFast") == NOW - 30
+    assert get_max_link_ts_for_node(db, 0x01, channel="MediumFast") == NOW - 10
+
+    # get_traceroutes
+    tr_lf, _ = get_traceroutes(db, channel="LongFast")
+    assert [r["trace_id"] for r in tr_lf] == [1]
+    assert tr_lf[0]["channel_id"] == "LongFast"
+
+    # get_traceroutes_for_node — checks (link_start = ? OR link_end = ?) AND channel_id = ?
+    tr_node_lf = get_traceroutes_for_node(db, 0x01, channel="LongFast")
+    assert [r["trace_id"] for r in tr_node_lf] == [1]
+    tr_node_mf = get_traceroutes_for_node(db, 0x03, channel="LongFast")
+    assert tr_node_mf == []
+
+    # get_recent_traceroutes
+    assert [r["trace_id"] for r in get_recent_traceroutes(db, channel="MediumFast")] == [3, 2]
+    assert [r["trace_id"] for r in get_recent_traceroutes(db, channel="")] == [4, 3, 2, 1]
+
+
+def test_upsert_node_map_report_preserves_existing_identity_and_position(db):
+    upsert_node(db, 0x12345678, long_name="Real Name", short_name="RN", role="ROUTER")
+    upsert_position(db, 0x12345678, 1000000, 2000000, 32, "position_app")
+    pos_before = db.execute(
+        "SELECT position_id FROM nodes WHERE nodenum = ?", (0x12345678,)
+    ).fetchone()["position_id"]
+
+    upsert_node_map_report(
+        db,
+        0x12345678,
+        long_name="MapReport Name",
+        short_name="MR",
+        role="CLIENT",
+        modem_preset="MEDIUM_FAST",
+        region="US",
+        hw_model="TBEAM",
+    )
+    row = get_node(db, 0x12345678)
+    assert row["long_name"] == "Real Name"
+    assert row["short_name"] == "RN"
+    assert row["role"] == "ROUTER"
+    assert row["modem_preset"] == "MEDIUM_FAST"
+    assert row["region"] == "US"
+    assert row["hw_model"] == "TBEAM"
+    pos_after = db.execute(
+        "SELECT position_id FROM nodes WHERE nodenum = ?", (0x12345678,)
+    ).fetchone()["position_id"]
+    assert pos_after == pos_before

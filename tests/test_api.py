@@ -1420,6 +1420,313 @@ def test_svg_response_is_gzipped_when_client_accepts(client, db):
 
 
 # ---------------------------------------------------------------------------
+# channel tagging, filtering, cache isolation, and UI
+# ---------------------------------------------------------------------------
+
+
+def test_api_channels_returns_sorted_distinct_channels(client, db):
+    insert_link(
+        db,
+        trace_id=1,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id="MediumFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id="LongFast",
+    )
+    insert_link(
+        db,
+        trace_id=3,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id=None,
+    )
+    resp = client.get("/api/channels")
+    assert resp.status_code == 200
+    assert resp.json() == ["LongFast", "MediumFast"]
+
+
+def test_api_traceroutes_returns_and_filters_channel_id(client, db):
+    insert_link(
+        db,
+        trace_id=1,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id="LongFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id="MediumFast",
+    )
+    insert_link(
+        db,
+        trace_id=3,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id=None,
+    )
+    all_rows = client.get("/api/traceroutes").json()
+    assert {r["trace_id"] for r in all_rows} == {1, 2, 3}
+    by_id = {r["trace_id"]: r for r in all_rows}
+    assert by_id[1]["channel_id"] == "LongFast"
+    assert by_id[3]["channel_id"] is None
+
+    empty_param = client.get("/api/traceroutes?channel=").json()
+    assert {r["trace_id"] for r in empty_param} == {1, 2, 3}
+
+    lf = client.get("/api/traceroutes?channel=LongFast").json()
+    assert [r["trace_id"] for r in lf] == [1]
+
+
+def test_api_nodes_includes_mapreport_metadata(client, db):
+    from mesh_graph.db import upsert_node_map_report
+
+    upsert_node_map_report(
+        db,
+        NODE_A,
+        long_name="Alpha",
+        short_name="ALP",
+        role="ROUTER",
+        modem_preset="MEDIUM_FAST",
+        region="US",
+        hw_model="TBEAM",
+    )
+    data = client.get("/api/nodes").json()
+    assert len(data) == 1
+    assert data[0]["modem_preset"] == "MEDIUM_FAST"
+    assert data[0]["region"] == "US"
+    assert data[0]["hw_model"] == "TBEAM"
+
+
+def test_graph_network_channel_filtering_and_cache_isolation(client, db):
+    node_c = 0xAAAA0003
+    insert_link(
+        db,
+        trace_id=1,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id="LongFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=node_c,
+        link_start=NODE_A,
+        link_end=node_c,
+        channel_id="MediumFast",
+    )
+    resp_lf = client.get("/graph/network?format=svg&include_clients=true&channel=LongFast")
+    resp_mf = client.get("/graph/network?format=svg&include_clients=true&channel=MediumFast")
+    resp_all = client.get("/graph/network?format=svg&include_clients=true")
+    assert resp_lf.status_code == 200
+    assert resp_mf.status_code == 200
+    assert resp_all.status_code == 200
+    assert f"!{NODE_B:08x}".encode() in resp_lf.content
+    assert f"!{node_c:08x}".encode() not in resp_lf.content
+    assert f"!{node_c:08x}".encode() in resp_mf.content
+    assert f"!{NODE_B:08x}".encode() not in resp_mf.content
+    assert f"!{NODE_B:08x}".encode() in resp_all.content
+    assert f"!{node_c:08x}".encode() in resp_all.content
+    assert len(client.app.state._graph_cache._data) == 3
+
+
+def test_graph_node_channel_filtering_and_cache_isolation_depth1_and_depth2(client, db):
+    node_c = 0xAAAA0003
+    node_d = 0xAAAA0004
+    insert_link(
+        db,
+        trace_id=1,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id="LongFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=node_c,
+        link_start=NODE_A,
+        link_end=node_c,
+        channel_id="MediumFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=node_d,
+        link_start=node_c,
+        link_end=node_d,
+        channel_id="MediumFast",
+    )
+
+    # depth=1
+    r1_lf = client.get(f"/graph/node/!{NODE_A:08x}?format=svg&depth=1&channel=LongFast")
+    r1_mf = client.get(f"/graph/node/!{NODE_A:08x}?format=svg&depth=1&channel=MediumFast")
+    assert f"!{NODE_B:08x}".encode() in r1_lf.content
+    assert f"!{node_c:08x}".encode() not in r1_lf.content
+    assert f"!{node_c:08x}".encode() in r1_mf.content
+    assert f"!{NODE_B:08x}".encode() not in r1_mf.content
+
+    # depth=2 (non-version cache key branch)
+    r2_lf = client.get(f"/graph/node/!{NODE_A:08x}?format=svg&depth=2&channel=LongFast")
+    r2_mf = client.get(f"/graph/node/!{NODE_A:08x}?format=svg&depth=2&channel=MediumFast")
+    assert f"!{node_d:08x}".encode() not in r2_lf.content
+    assert f"!{node_d:08x}".encode() in r2_mf.content
+    assert len(client.app.state._graph_cache._data) == 4
+
+
+def test_graph_routes_and_max_count_channel_filtering(client, db):
+    node_via_lf = 0xAAAA0003
+    node_via_mf = 0xAAAA0004
+    insert_link(
+        db,
+        trace_id=1,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=node_via_lf,
+        ts=NOW,
+        channel_id="LongFast",
+    )
+    insert_link(
+        db,
+        trace_id=1,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=node_via_lf,
+        link_end=NODE_B,
+        ts=NOW,
+        channel_id="LongFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=node_via_mf,
+        ts=NOW,
+        channel_id="MediumFast",
+    )
+    insert_link(
+        db,
+        trace_id=2,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=node_via_mf,
+        link_end=NODE_B,
+        ts=NOW,
+        channel_id="MediumFast",
+    )
+    stats_all = client.get(f"/api/routes_max_count?from=!{NODE_A:08x}&to=!{NODE_B:08x}").json()
+    stats_lf = client.get(
+        f"/api/routes_max_count?from=!{NODE_A:08x}&to=!{NODE_B:08x}&channel=LongFast"
+    ).json()
+    assert stats_all["total_paths"] == 2
+    assert stats_lf["total_paths"] == 1
+
+    g_lf = client.get(f"/graph/routes?from=!{NODE_A:08x}&to=!{NODE_B:08x}&channel=LongFast")
+    g_mf = client.get(f"/graph/routes?from=!{NODE_A:08x}&to=!{NODE_B:08x}&channel=MediumFast")
+    assert f"!{node_via_lf:08x}".encode() in g_lf.content
+    assert f"!{node_via_mf:08x}".encode() not in g_lf.content
+    assert f"!{node_via_mf:08x}".encode() in g_mf.content
+    assert f"!{node_via_lf:08x}".encode() not in g_mf.content
+
+
+def test_ui_pages_render_channel_selectors_badges_and_mapreport_metadata(client, db):
+    from mesh_graph.db import upsert_node_map_report
+
+    upsert_node_map_report(
+        db,
+        NODE_A,
+        long_name="Alpha",
+        short_name="ALP",
+        role="ROUTER",
+        modem_preset="MEDIUM_FAST",
+        region="US",
+        hw_model="TBEAM",
+    )
+    insert_link(
+        db,
+        trace_id=10,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id="MediumFast",
+    )
+    insert_link(
+        db,
+        trace_id=11,
+        from_id=NODE_A,
+        to_id=NODE_B,
+        link_start=NODE_A,
+        link_end=NODE_B,
+        channel_id="LongFast",
+    )
+
+    net = client.get("/network")
+    assert net.status_code == 200
+    assert "All channels" in net.text
+    assert "MediumFast" in net.text
+    assert "LongFast" in net.text
+
+    tr_list = client.get("/traceroutes?channel=MediumFast")
+    assert tr_list.status_code == 200
+    assert "All channels" in tr_list.text
+    assert 'class="channel-badge">MediumFast<' in tr_list.text
+    assert ">10<" in tr_list.text
+    assert ">11<" not in tr_list.text
+
+    tr_partial = client.get("/traceroutes/partial?channel=LongFast")
+    assert tr_partial.status_code == 200
+    assert ">11<" in tr_partial.text
+    assert ">10<" not in tr_partial.text
+
+    tr_detail = client.get("/traceroutes/10")
+    assert tr_detail.status_code == 200
+    assert 'class="channel-badge">MediumFast<' in tr_detail.text
+
+    node_page = client.get(f"/nodes/!{NODE_A:08x}?channel=MediumFast")
+    assert node_page.status_code == 200
+    assert "All channels" in node_page.text
+    assert "Modem preset (MapReport)" in node_page.text
+    assert "MEDIUM_FAST" in node_page.text
+    assert "Region (MapReport)" in node_page.text
+    assert "Hardware (MapReport)" in node_page.text
+
+    routes_page = client.get("/routes")
+    assert routes_page.status_code == 200
+    assert "All channels" in routes_page.text
+    assert "MediumFast" in routes_page.text
+
+
+# ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 
