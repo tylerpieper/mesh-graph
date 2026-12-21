@@ -200,7 +200,12 @@ def geojson_node(
     with traced_span(
         "api.geojson.node",
         warn_ms=5000,
-        attributes={"node_id": node_id, "direction": direction, "depth": depth, "shortest_path": shortest_path},
+        attributes={
+            "node_id": node_id,
+            "direction": direction,
+            "depth": depth,
+            "shortest_path": shortest_path,
+        },
     ):
         _reject_unknown_query_params(request, _NODE_GEOJSON_QUERY_PARAMS)
         db: sqlite3.Connection = request.app.state.db

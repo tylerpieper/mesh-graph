@@ -643,27 +643,27 @@ def _filter_shortest_paths(rows: list[sqlite3.Row], node_id: int, mode: str) -> 
         u, v = r["link_start"], r["link_end"]
         w = _snr_weight(r["snr"])
         if G_w.has_edge(u, v):
-            G_w[u][v]['weight'] = min(G_w[u][v]['weight'], w)
+            G_w[u][v]["weight"] = min(G_w[u][v]["weight"], w)
         else:
             G_w.add_edge(u, v, weight=w)
 
     keep_edges = set()
     if mode in ("outbound", "both"):
         try:
-            _, paths = nx.single_source_dijkstra(G_w, node_id, weight='weight')
+            _, paths = nx.single_source_dijkstra(G_w, node_id, weight="weight")
             for path in paths.values():
                 for i in range(len(path) - 1):
-                    keep_edges.add((path[i], path[i+1]))
+                    keep_edges.add((path[i], path[i + 1]))
         except nx.NodeNotFound:
             pass
 
     if mode in ("inbound", "both"):
         G_rev = G_w.reverse()
         try:
-            _, paths = nx.single_source_dijkstra(G_rev, node_id, weight='weight')
+            _, paths = nx.single_source_dijkstra(G_rev, node_id, weight="weight")
             for path in paths.values():
                 for i in range(len(path) - 1):
-                    keep_edges.add((path[i+1], path[i]))
+                    keep_edges.add((path[i + 1], path[i]))
         except nx.NodeNotFound:
             pass
 

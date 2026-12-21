@@ -49,7 +49,15 @@ _TRACE_GRAPH_QUERY_PARAMS = {
     "communities",
     "clickable",
 }
-_NODE_GRAPH_QUERY_PARAMS = {"format", "start", "end", "direction", "depth", "clickable", "shortest_path"}
+_NODE_GRAPH_QUERY_PARAMS = {
+    "format",
+    "start",
+    "end",
+    "direction",
+    "depth",
+    "clickable",
+    "shortest_path",
+}
 
 
 def _parse_time_range(
@@ -291,7 +299,12 @@ def create_app(
         with traced_span(
             "api.graph.node",
             warn_ms=5000,
-            attributes={"format": format, "direction": direction, "depth": depth, "shortest_path": shortest_path},
+            attributes={
+                "format": format,
+                "direction": direction,
+                "depth": depth,
+                "shortest_path": shortest_path,
+            },
         ):
             _reject_unknown_query_params(request, _NODE_GRAPH_QUERY_PARAMS)
             if format not in _MEDIA_TYPES:

@@ -807,7 +807,12 @@ def build_node_geojson(
     with traced_span(
         "geo.build_node_geojson",
         warn_ms=2000,
-        attributes={"node_id": node_id, "direction": direction, "depth": depth, "shortest_path": shortest_path},
+        attributes={
+            "node_id": node_id,
+            "direction": direction,
+            "depth": depth,
+            "shortest_path": shortest_path,
+        },
     ) as span:
         if direction not in {"inbound", "outbound", "both", "network"}:
             raise ValueError(f"Unsupported direction '{direction}'")
@@ -860,6 +865,7 @@ def build_node_geojson(
 
         if shortest_path:
             from mesh_graph.graph.builder import _filter_shortest_paths
+
             mode = "both" if direction == "network" else direction
             rows = _filter_shortest_paths(rows, node_id, mode)
 
