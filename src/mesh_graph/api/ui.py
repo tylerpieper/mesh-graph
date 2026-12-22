@@ -398,6 +398,28 @@ def traceroute_detail(
     )
 
 
+def _format_route_node_display(db, raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    try:
+        nid = parse_node_id(raw)
+    except ValueError:
+        return raw.strip()
+    hex_id = f"!{nid:08x}"
+    node = get_node(db, nid)
+    if node is None:
+        return hex_id
+    long_name = node["long_name"] or ""
+    short_name = node["short_name"] or ""
+    if long_name and short_name:
+        return f"{long_name} ({short_name}) - {hex_id}"
+    if long_name:
+        return f"{long_name} - {hex_id}"
+    if short_name:
+        return f"{short_name} - {hex_id}"
+    return hex_id
+
+
 @router.get("/routes", response_class=HTMLResponse)
 def routes_page(
     request: Request,
@@ -419,6 +441,8 @@ def routes_page(
             "to_id": to_node,
             "channels": channels,
             "selected_channel": selected_channel,
+            "from_display": _format_route_node_display(db, from_node),
+            "to_display": _format_route_node_display(db, to_node),
         },
     )
 
